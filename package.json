@@ -1,0 +1,56 @@
+{
+  "name": "cataly-desktop",
+  "productName": "Cataly",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cataly desktop workspace",
+  "author": "Cataly",
+  "main": "main.cjs",
+  "scripts": {
+    "build": "vite build --base=./",
+    "start": "npm run build && electron .",
+    "pack": "npm run build && electron-builder --dir",
+    "dist": "npm run build && electron-builder"
+  },
+  "devDependencies": {
+    "@fontsource-variable/geist": "5.3.1",
+    "@fontsource-variable/geist-mono": "5.3.1",
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
+    "lucide": "1.92.0",
+    "pretendard": "1.3.9",
+    "vite": "8.4.4"
+  },
+  "build": {
+    "appId": "dev.cataly.desktop",
+    "extraResources": [
+      { "from": "node_modules/@fontsource-variable/geist/LICENSE", "to": "licenses/Geist.txt" },
+      { "from": "node_modules/@fontsource-variable/geist-mono/LICENSE", "to": "licenses/GeistMono.txt" },
+      { "from": "node_modules/pretendard/dist/web/variable/pretendardvariable.css", "to": "licenses/Pretendard.css" },
+      { "from": "node_modules/lucide/LICENSE", "to": "licenses/Lucide.txt" }
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "main.cjs",
+      "preload.cjs",
+      "hub.cjs"
+    ],
+    "mac": {
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "Cataly Orb가 목소리에 맞춰 움직이도록 이 기기에서 음량과 주파수를 분석합니다."
+      },
+      "target": "dmg",
+      "category": "public.app-category.developer-tools"
+    },
+    "win": {
+      "target": "nsis"
+    },
+    "linux": {
+      "target": "AppImage",
+      "category": "Development"
+    }
+  }
+}
