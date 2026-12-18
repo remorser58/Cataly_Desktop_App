@@ -3,6 +3,18 @@
 #![cfg(all(target_os = "macos", any(not(test), feature = "macos-probe")))]
 
 const CANARY: &str = "cataly-diagnostic-test-project-canary";
+// OMP's bundled addon for this architecture, the other one, and inert content.
+const NATIVES: &str = if cfg!(target_arch = "aarch64") {
+    "pi_natives.darwin-arm64.node"
+} else {
+    "pi_natives.darwin-x64.node"
+};
+const OTHER: &str = if cfg!(target_arch = "aarch64") {
+    "pi_natives.darwin-x64.node"
+} else {
+    "pi_natives.darwin-arm64.node"
+};
+const ADDON: &[u8] = b"cataly inert natives fixture\n";
 
 #[cfg(test)]
 mod tests {
@@ -48,6 +60,28 @@ mod tests {
             Ok(launched) => panic!("unexpected launch: {:?}", launched.shutdown()),
             Err(error) => assert_eq!(error.kind(), expected, "{error}"),
         }
+    }
+
+    // Darwin files inherit their directory's group, under /private/tmp
+    // wheel, and only a member may set setgid. Take the caller's group.
+    fn own_group(path: &Path) {
+        use std::os::unix::fs::MetadataExt;
+        let gid = rustix::process::getegid().as_raw();
+        if fs::symlink_metadata(path).unwrap().gid() != gid {
+            std::os::unix::fs::chown(path, None, Some(gid)).unwrap();
+        }
+    }
+
+    // A silently dropped special bit would turn a rejection into a pass.
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::MetadataExt;
+        fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(path).unwrap().mode() & 0o7777,
+            mode,
+            "{}",
+            path.display()
+        );
     }
 
     fn probe_cli(engine: &Path) -> std::process::Output {
@@ -112,8 +146,9 @@ mod tests {
             assert_denied(&folded);
         }
 
+        own_group(&engine);
         for mode in [0o600, 0o702, 0o720, 0o2700, 0o4700] {
-            fs::set_permissions(&engine, Permissions::from_mode(mode)).unwrap();
+            set_mode(&engine, mode);
             assert_denied(&engine);
         }
         fs::set_permissions(&engine, Permissions::from_mode(0o700)).unwrap();
@@ -170,13 +205,17 @@ mod tests {
     fn compile_peer(dir: &Path, name: &str) -> PathBuf {
         let engine = dir.join(name);
         let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let build = Command::new(compiler)
+        let mut build = Command::new(compiler);
+        build
             .args(["--edition=2024", "--crate-name", "cataly_macos_probe_peer"])
             .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/macos_probe.rs"))
             .arg("-o")
-            .arg(&engine)
-            .output()
-            .unwrap();
+            .arg(&engine);
+        // The peer expects exactly the grant of the host build under test.
+        if cfg!(feature = "macos-bundled-omp") {
+            build.args(["--cfg", "feature=\"macos-bundled-omp\""]);
+        }
+        let build = build.output().unwrap();
         assert!(
             build.status.success(),
             "standalone peer compilation failed: {}",
@@ -515,6 +554,88 @@ mod tests {
         }
     }
 
+    fn install_natives(dir: &Path) -> PathBuf {
+        for name in [super::NATIVES, super::OTHER] {
+            let path = dir.join(name);
+            fs::write(&path, super::ADDON).unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+        }
+        dir.join(super::NATIVES)
+    }
+
+    // The peer asserts its own access: an opt-in build grants the exact
+    // addon read-only, a standard build ignores it, never the other sibling.
+    #[test]
+    fn macos_natives_sidecar_follows_build_opt_in() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let check = compile_peer(dir.path(), "check-peer");
+        let peer = compile_peer(dir.path(), "session-peer");
+        let natives = install_natives(dir.path());
+        let project = create_project(dir.path());
+
+        let reply = exchange(&check, Request::Check);
+        assert!(matches!(reply, Reply::Checked), "{reply:?}");
+        for (launch, role) in session_launches(&peer) {
+            exercise_sessions(launch, role, Some(&project));
+            assert_project_unchanged(&project);
+        }
+        assert_eq!(fs::read(&natives).unwrap(), super::ADDON);
+    }
+
+    #[cfg(feature = "macos-bundled-omp")]
+    #[test]
+    fn macos_bundled_natives_reject_unsafe_installs() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        // Never started: every case must stop at the installation check.
+        let engine = dir.path().join("omp");
+        fs::copy("/usr/bin/true", &engine).unwrap();
+        fs::set_permissions(&engine, Permissions::from_mode(0o700)).unwrap();
+        let natives = install_natives(dir.path());
+        let assert_isolated = |what: &str| {
+            let reply = exchange(&engine, Request::Check);
+            assert!(
+                matches!(reply, Reply::Error(Fault::Isolation)),
+                "{what}: {reply:?}"
+            );
+            for (launch, role) in session_launches(&engine) {
+                with_session_host(launch, role, |call, _| {
+                    let reply = call(Request::OpenSession);
+                    assert!(
+                        matches!(reply, Reply::Error(Fault::Isolation)),
+                        "{what} {role:?}: {reply:?}"
+                    );
+                    assert!(snapshot(call(Request::Sessions)).is_empty());
+                });
+            }
+        };
+
+        own_group(&natives);
+        for mode in [0o664, 0o646, 0o2644, 0o4644] {
+            set_mode(&natives, mode);
+            assert_isolated(&format!("mode {mode:o}"));
+        }
+        fs::set_permissions(&natives, Permissions::from_mode(0o644)).unwrap();
+        let linked = dir.path().join("linked");
+        fs::hard_link(&natives, &linked).unwrap();
+        assert_isolated("second name");
+        fs::remove_file(&linked).unwrap();
+
+        let addon = dir.path().join("addon");
+        let folded = dir.path().join(super::NATIVES.to_uppercase());
+        fs::rename(&natives, &folded).unwrap();
+        if natives.try_exists().unwrap() {
+            assert_isolated("case-folded alias");
+        }
+        fs::rename(&folded, &addon).unwrap();
+        for target in [addon.clone(), dir.path().join("absent")] {
+            symlink(&target, &natives).unwrap();
+            assert_isolated(&format!("link to {}", target.display()));
+            fs::remove_file(&natives).unwrap();
+        }
+        fs::create_dir(&natives).unwrap();
+        assert_isolated("directory");
+    }
+
     #[test]
     #[ignore = "requires explicit CATALY_OMP pointing to a trusted installed OMP"]
     fn macos_engine_check_live_omp() {
@@ -587,6 +708,34 @@ fn main() {
     for (key, value) in env::vars() {
         assert_no_project(&key);
         assert_no_project(&value);
+        assert!(
+            !key.starts_with("CATALY"),
+            "launcher state reached the worker"
+        );
+    }
+
+    // Only an opt-in build binds the exact addon beside OMP, read-only, and
+    // points extraction below the executable, where nothing can exist.
+    let natives = exe.with_file_name(NATIVES);
+    let present = natives.symlink_metadata().is_ok();
+    if cfg!(feature = "macos-bundled-omp") && present {
+        let extraction = exe.join("natives");
+        assert_eq!(
+            env::var_os("PI_NATIVES_DIR"),
+            Some(extraction.clone().into_os_string())
+        );
+        assert!(fs::symlink_metadata(extraction).is_err());
+        assert_eq!(fs::read(&natives).unwrap(), ADDON);
+        assert_denied(fs::File::options().write(true).open(&natives));
+    } else {
+        assert_eq!(env::var_os("PI_NATIVES_DIR"), None);
+        if present {
+            assert_denied(fs::File::open(&natives));
+        }
+    }
+    let other = exe.with_file_name(OTHER);
+    if other.symlink_metadata().is_ok() {
+        assert_denied(fs::File::open(other));
     }
 
     // This process, not just the trampoline, must inherit the restrictions.

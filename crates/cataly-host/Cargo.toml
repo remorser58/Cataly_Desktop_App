@@ -6,6 +6,8 @@ publish.workspace = true
 
 [features]
 macos-probe = ["cataly-protocol/macos-probe", "dep:tokio", "dep:sysctl"]
+macos-bundled-omp = ["macos-probe"]
+linux-bundled-omp = []
 
 [dependencies]
 cataly-core = { path = "../cataly-core" }

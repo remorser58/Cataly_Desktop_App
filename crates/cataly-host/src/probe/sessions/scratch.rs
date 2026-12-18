@@ -1,11 +1,12 @@
 //! Linux Workspace bursts only. Never share extracted code between workers.
 use super::{Failure, Registry, private_home};
 use cataly_core::pressure::{HEADROOM, PER_STARTING};
+use cataly_core::session::ScratchGate;
 use cataly_protocol::MAX_JOBS;
 use rustix::fs::{StatFs, fstat, fstatfs};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::MutexGuard;
 
 const ROOT: &str = "/dev/shm";
 // OMP 19.8.2 expands ~170 MB per private home. Budget one extra startup
@@ -30,24 +31,36 @@ fn tmpfs(fs: &StatFs) -> bool {
 }
 
 impl Registry {
+    pub(super) fn scratch_gate(&self) -> MutexGuard<'_, ScratchGate> {
+        self.scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(super) fn queued_home(&self, available: Option<u64>) -> Result<tempfile::TempDir, Failure> {
-        if self.workspace && !self.scratch_failed.load(Ordering::Relaxed) && eligible(available) {
-            match super::super::private_home_in(ROOT) {
-                // Only a clean pre-launch failure can use the original root.
-                Err(Failure::Profile) => self.scratch_failed.store(true, Ordering::Relaxed),
-                result => return result,
+        // No lock across mount checks, directory creation or worker startup.
+        if self.workspace && self.scratch_gate().begin() {
+            if eligible(available) {
+                match super::super::private_home_in(ROOT) {
+                    Ok(home) => return Ok(home),
+                    Err(cause) => {
+                        self.scratch_gate().failed();
+                        // Only a clean pre-launch failure can use the original root.
+                        if cause != Failure::Profile {
+                            return Err(cause);
+                        }
+                    }
+                }
+            } else {
+                self.scratch_gate().cancelled();
             }
         }
         private_home()
     }
+}
 
-    // A mount may satisfy statfs but still forbid the engine's executable
-    // mappings. Change future choices, never replay an attempted launch.
-    pub(super) fn failed_start(&self, home: &Path) {
-        if home.parent() == Some(Path::new(ROOT)) {
-            self.scratch_failed.store(true, Ordering::Relaxed);
-        }
-    }
+pub(super) fn selected(home: &Path) -> bool {
+    home.parent() == Some(Path::new(ROOT))
 }
 
 fn eligible(available: Option<u64>) -> bool {
@@ -64,7 +77,7 @@ fn space_for_homes(blocks: u64, size: impl TryInto<u64>) -> bool {
 // Recheck the actual home in the exec child, not available capacity: other
 // launches can consume the reserve between the decision and exec.
 pub(super) fn valid_home(home: &Path) -> bool {
-    home.parent() == Some(Path::new(ROOT))
+    selected(home)
         && mount(ROOT).is_some_and(|fs| tmpfs(&fs))
         && home.symlink_metadata().is_ok_and(|metadata| {
             metadata.is_dir()
@@ -83,13 +96,22 @@ mod tests {
             workspace: true,
             ..Registry::default()
         };
-        registry.failed_start(Path::new("/tmp/cataly-probe-a"));
-        assert!(!registry.scratch_failed.load(Ordering::Relaxed));
-        registry.failed_start(Path::new("/dev/shm/cataly-probe-b"));
-        let home = registry.queued_home(Some(u64::MAX)).unwrap();
-        assert_eq!(home.path().parent(), Some(Path::new("/tmp")));
+        let home = registry.queued_home(None).unwrap();
+        assert!(!selected(home.path()));
         home.close().unwrap();
-        assert!(registry.scratch_failed.load(Ordering::Relaxed));
+        assert!(registry.scratch_gate().begin());
+        // A second worker must not wait for the first, or follow it onto
+        // a mount that has not yet run a successful get_state.
+        for failed in [false, true] {
+            if failed {
+                registry.scratch_gate().failed();
+            }
+            let home = registry.queued_home(Some(u64::MAX)).unwrap();
+            assert_eq!(home.path().parent(), Some(Path::new("/tmp")));
+            home.close().unwrap();
+            assert!(!registry.scratch_gate().begin());
+        }
+        assert!(Registry::default().scratch_gate().begin());
     }
 
     #[test]

@@ -116,17 +116,20 @@ fn open_root(path: &str) -> Result<OwnedFd, Fault> {
     fs::openat2(CWD, path, flags, Mode::empty(), resolve).map_err(fault)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn local_filesystem(fd: &impl std::os::fd::AsFd) -> Result<bool, Fault> {
+    let fs_type = fs::fstatfs(fd).map_err(fault)?.f_type as u64 & 0xFFFF_FFFF;
+    Ok(LOCAL_FS.contains(&fs_type))
+}
+
 pub(crate) fn open_local_dir(path: &str) -> Result<OwnedFd, Fault> {
     if !valid_abs(path) {
         return Err(Fault::InvalidPath);
     }
     let fd = open_root(path)?;
     #[cfg(target_os = "linux")]
-    {
-        let fs_type = fs::fstatfs(&fd).map_err(fault)?.f_type as u64 & 0xFFFF_FFFF;
-        if !LOCAL_FS.contains(&fs_type) {
-            return Err(Fault::Unsupported);
-        }
+    if !local_filesystem(&fd)? {
+        return Err(Fault::Unsupported);
     }
     Ok(fd)
 }

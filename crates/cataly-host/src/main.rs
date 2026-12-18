@@ -68,10 +68,16 @@ fn main() -> ExitCode {
     let mut mode = args.next();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if mode.as_deref() == Some("capabilities".as_ref()) {
-        return if args.next().is_none() {
-            ipc::capabilities::cli()
-        } else {
-            ExitCode::from(2)
+        return match args.next().as_deref() {
+            None => ipc::capabilities::cli(false),
+            Some(flag)
+                if flag == "--schema"
+                    && args.next().as_deref() == Some("2".as_ref())
+                    && args.next().is_none() =>
+            {
+                ipc::capabilities::cli(true)
+            }
+            _ => ExitCode::from(2),
         };
     }
     let connect = mode.as_deref() == Some("connect".as_ref());

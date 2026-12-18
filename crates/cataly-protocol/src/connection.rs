@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod tests;
 
-const OPENING_LIMIT: usize = 512;
+/// Maximum encoded opening frame size in bytes, excluding the length prefix.
+pub const OPENING_LIMIT: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostRole {

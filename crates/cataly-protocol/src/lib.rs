@@ -4,7 +4,7 @@
 #[cfg(unix)]
 mod connection;
 #[cfg(unix)]
-pub use connection::{Capabilities, Connection, HostRole, accept};
+pub use connection::{Capabilities, Connection, HostRole, OPENING_LIMIT, accept};
 #[cfg(unix)]
 mod deadline;
 #[cfg(unix)]

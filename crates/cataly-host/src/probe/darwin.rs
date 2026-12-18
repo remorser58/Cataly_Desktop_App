@@ -3,6 +3,9 @@
 //! host as `diagnostic-exec`. That process proves network, fork and
 //! out-of-scope file access are refused in itself, reports `CONFINED`, then
 //! replaces itself with OMP. Any failure stops before OMP starts.
+//!
+//! Only the opt-in `macos-bundled-omp` build lets OMP read and map one
+//! trusted addon beside its executable; the standard build never grants it.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -21,6 +24,18 @@ const PREFIX: &[u8] = b"cataly-probe-";
 const LAUNCHER: &str = "diagnostic-exec";
 // Inert for the host and for a test harness if fork were ever permitted.
 const FORK_PROBE: &str = "--help";
+// The exact sibling OMP's compiled loader tries once extraction into its
+// natives directory fails. One file, never its directory.
+#[cfg(feature = "macos-bundled-omp")]
+const NATIVES: &str = if cfg!(target_arch = "aarch64") {
+    "pi_natives.darwin-arm64.node"
+} else {
+    "pi_natives.darwin-x64.node"
+};
+// Host-to-trampoline opt-in, set only on the env-cleared Seatbelt launch.
+// OMP's own environment is rebuilt from empty and never inherits it.
+#[cfg(feature = "macos-bundled-omp")]
+const BOUND: &str = "CATALY_BUNDLED_NATIVES";
 
 /// Unspawned confined chain. Paths are preflighted here because a missing
 /// engine would otherwise surface only as a sandboxed exec failure.
@@ -30,7 +45,7 @@ pub(super) fn command(
     session: &str,
 ) -> Result<tokio::process::Command, super::Failure> {
     use super::Failure;
-    check_engine(engine).map_err(|error| {
+    let natives = bind(engine, home).map_err(|error| {
         if error.kind() == ErrorKind::NotFound {
             Failure::Missing
         } else {
@@ -42,7 +57,7 @@ pub(super) fn command(
     }
     cataly_protocol::trusted_executable(Path::new(SANDBOX_EXEC)).map_err(|_| Failure::Isolation)?;
     let host = host().map_err(|_| Failure::Isolation)?;
-    let mut command = confined(&host, engine, home);
+    let mut command = confined(&host, engine, home, natives.as_deref());
     command.arg(LAUNCHER).arg(engine).arg(session);
     Ok(command)
 }
@@ -62,22 +77,60 @@ pub(crate) fn exec(engine: &Path, session: &str) -> io::Result<()> {
     if !cataly_core::valid_session(session) || normal(engine).as_os_str() != engine.as_os_str() {
         return Err(ErrorKind::InvalidInput.into());
     }
-    check_engine(engine)?;
+    // Re-verify the host's decision; it must match the profile's grant.
+    let natives = bind(engine, &home)?;
+    #[cfg(feature = "macos-bundled-omp")]
+    if natives.is_some() != std::env::var_os(BOUND).is_some_and(|value| value == "1") {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
     confinement(&home, &host()?)?;
     let mut stdout = io::stdout().lock();
     stdout.write_all(CONFINED)?;
     stdout.flush()?;
     drop(stdout);
-    Err(super::prepare_diagnostic(engine, &home, session)
-        .into_std()
-        .exec())
+    Err(
+        super::prepare_diagnostic(engine, &home, session, natives.is_some())
+            .into_std()
+            .exec(),
+    )
 }
 
 // Seatbelt literal rules use the kernel's spelling even on case-folding
 // volumes. Reject aliases before reporting confinement to the parent.
 pub(super) fn check_engine(path: &Path) -> io::Result<()> {
-    use rustix::fs::{Mode, OFlags, getpath, open};
+    trusted_engine(path).map(drop)
+}
+
+/// The engine, then the addon an opt-in build grants beside it. An absent
+/// addon is no grant; any other untrusted state rejects the installation.
+fn trusted_engine(path: &Path) -> io::Result<Option<PathBuf>> {
     cataly_protocol::trusted_executable(path)?;
+    let engine = exact(path)?;
+    #[cfg(feature = "macos-bundled-omp")]
+    {
+        natives(path, engine.metadata()?.uid())
+    }
+    #[cfg(not(feature = "macos-bundled-omp"))]
+    {
+        drop(engine);
+        Ok(None)
+    }
+}
+
+// The worker can write its home. It must never map code from there.
+fn bind(engine: &Path, home: &Path) -> io::Result<Option<PathBuf>> {
+    let natives = trusted_engine(engine)?;
+    if natives
+        .as_deref()
+        .is_some_and(|path| path.starts_with(home))
+    {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    Ok(natives)
+}
+
+fn exact(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, getpath, open};
     let fd = open(
         path,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW_ANY | OFlags::NONBLOCK | OFlags::NOCTTY,
@@ -86,10 +139,51 @@ pub(super) fn check_engine(path: &Path) -> io::Result<()> {
     if getpath(&fd)?.as_bytes() != path.as_os_str().as_encoded_bytes() {
         return Err(ErrorKind::PermissionDenied.into());
     }
-    Ok(())
+    Ok(fd.into())
 }
 
-fn confined(host: &Path, engine: &Path, home: &Path) -> tokio::process::Command {
+// The sibling shares the engine's verified directory. Present in any form,
+// including a dangling link or a case-folded alias, it must be trusted;
+// that failure is never reported as a missing engine.
+#[cfg(feature = "macos-bundled-omp")]
+fn natives(engine: &Path, owner: u32) -> io::Result<Option<PathBuf>> {
+    let path = engine.with_file_name(NATIVES);
+    if let Err(error) = path.symlink_metadata()
+        && error.kind() == ErrorKind::NotFound
+    {
+        return Ok(None);
+    }
+    let meta = exact(&path)
+        .and_then(|file| file.metadata())
+        .map_err(|_| Error::from(ErrorKind::PermissionDenied))?;
+    let me = rustix::process::geteuid().as_raw();
+    if !trusted_natives(
+        owner,
+        me,
+        meta.is_file(),
+        meta.uid(),
+        meta.mode(),
+        meta.nlink(),
+    ) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    Ok(Some(path))
+}
+
+// The engine's policy without the execute bit: a single-name regular file
+// with no writer beyond the engine's own. A root engine needs a root addon.
+#[cfg(feature = "macos-bundled-omp")]
+fn trusted_natives(owner: u32, me: u32, regular: bool, uid: u32, mode: u32, links: u64) -> bool {
+    regular && links == 1 && mode & 0o6022 == 0 && (uid == 0 || (uid == me && owner != 0))
+}
+
+/// `natives` replaces the neutral engine binding only for a trusted addon.
+fn confined(
+    host: &Path,
+    engine: &Path,
+    home: &Path,
+    natives: Option<&Path>,
+) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(SANDBOX_EXEC);
     command
         .env_clear()
@@ -99,10 +193,16 @@ fn confined(host: &Path, engine: &Path, home: &Path) -> tokio::process::Command 
         .arg("-D")
         .arg(param("ENGINE", engine))
         .arg("-D")
+        .arg(param("NATIVES", natives.unwrap_or(engine)))
+        .arg("-D")
         .arg(param("HOST", host))
         .arg("-p")
         .arg(PROFILE)
         .arg(host);
+    #[cfg(feature = "macos-bundled-omp")]
+    if natives.is_some() {
+        command.env(BOUND, "1");
+    }
     command
 }
 
@@ -265,7 +365,7 @@ mod tests {
         let home = private();
         let host = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
         let (_, module) = module_path!().split_once("::").unwrap();
-        let output = confined(&host, Path::new("/usr/bin/true"), home.path())
+        let output = confined(&host, Path::new("/usr/bin/true"), home.path(), None)
             .into_std()
             .arg("--exact")
             .arg(format!("{module}::inside"))
@@ -336,6 +436,138 @@ mod tests {
         assert_eq!(
             command(engine, home.path(), &session).err(),
             Some(super::super::Failure::Profile)
+        );
+    }
+
+    #[cfg(feature = "macos-bundled-omp")]
+    fn rustc(dir: &Path, kind: &str, source: &str, out: &Path, link: &[&std::ffi::OsStr]) {
+        let src = dir.join(format!("{kind}.rs"));
+        fs::write(&src, source).unwrap();
+        let mut arg = OsString::from("link-arg=-Wl");
+        for part in link {
+            arg.push(",");
+            arg.push(part);
+        }
+        let build =
+            std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+                .args(["--edition=2024", "--crate-type", kind, "--crate-name"])
+                .arg(format!("cataly_natives_{kind}"))
+                .arg("-C")
+                .arg(arg)
+                .arg(&src)
+                .arg("-o")
+                .arg(out)
+                .output()
+                .unwrap();
+        assert!(
+            build.status.success(),
+            "{kind} fixture: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+    }
+
+    // dyld must map a needed library before `main`, so a confined start is
+    // evidence of the read and executable-mapping grant, not just a stat.
+    #[cfg(feature = "macos-bundled-omp")]
+    #[test]
+    fn bundled_natives_are_mapped_only_when_bound() {
+        let work = tempfile::tempdir_in(TEMP).unwrap();
+        let bin = work.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        fs::set_permissions(&bin, Permissions::from_mode(0o700)).unwrap();
+        let addon = bin.join(NATIVES);
+        let engine = bin.join("omp");
+        // Inert sources, both built before any sandbox applies.
+        rustc(
+            work.path(),
+            "cdylib",
+            "",
+            &addon,
+            &[std::ffi::OsStr::new("-install_name"), addon.as_os_str()],
+        );
+        rustc(
+            work.path(),
+            "bin",
+            "fn main() {}\n",
+            &engine,
+            &[std::ffi::OsStr::new("-needed_library"), addon.as_os_str()],
+        );
+        // Independent of the developer's umask.
+        fs::set_permissions(&addon, Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&engine, Permissions::from_mode(0o700)).unwrap();
+        let bound = trusted_engine(&engine).unwrap();
+        assert_eq!(bound.as_deref(), Some(addon.as_path()));
+
+        let home = private();
+        let run = |natives: Option<&Path>| {
+            confined(&engine, &engine, home.path(), natives)
+                .into_std()
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
+        };
+        let mapped = run(bound.as_deref());
+        assert!(
+            mapped.status.success(),
+            "{}",
+            String::from_utf8_lossy(&mapped.stderr)
+        );
+        let refused = run(None);
+        let log = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{log}");
+        assert!(log.contains(NATIVES), "{log}");
+
+        // The unbound case also denies reading the library. Make the same
+        // library readable as part of HOME to isolate the map restriction.
+        // Keep the executable outside this writable tree.
+        let outside = work.path().join("needs-addon");
+        fs::rename(&engine, &outside).unwrap();
+        let writable = confined(&outside, &outside, &bin, None)
+            .into_std()
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&writable.stderr);
+        assert!(!writable.status.success(), "{log}");
+        assert!(log.contains(NATIVES), "{log}");
+    }
+
+    #[cfg(feature = "macos-bundled-omp")]
+    #[test]
+    fn bundled_natives_never_widen_writers() {
+        let me = 501;
+        let file = |owner, uid, mode, links| trusted_natives(owner, me, true, uid, mode, links);
+        assert!(file(me, me, 0o644, 1));
+        assert!(file(me, 0, 0o755, 1));
+        assert!(file(0, 0, 0o444, 1));
+        // A root engine must not trust an addon its user can replace.
+        assert!(!file(0, me, 0o644, 1));
+        assert!(!file(me, 502, 0o644, 1));
+        for mode in [0o664, 0o646, 0o2644, 0o4644] {
+            assert!(!file(me, me, mode, 1), "{mode:o}");
+        }
+        assert!(!file(me, me, 0o644, 2));
+        assert!(!trusted_natives(me, me, false, me, 0o644, 1));
+    }
+
+    #[cfg(feature = "macos-bundled-omp")]
+    #[test]
+    fn bundled_natives_in_the_writable_home_are_isolation() {
+        let home = private();
+        let engine = home.path().join("omp");
+        fs::copy("/usr/bin/true", &engine).unwrap();
+        fs::set_permissions(&engine, Permissions::from_mode(0o700)).unwrap();
+        let addon = home.path().join(NATIVES);
+        fs::write(&addon, b"inert").unwrap();
+        fs::set_permissions(&addon, Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            trusted_engine(&engine).unwrap().as_deref(),
+            Some(addon.as_path())
+        );
+        let session = super::super::session_id().unwrap();
+        assert_eq!(
+            command(&engine, home.path(), &session).err(),
+            Some(super::super::Failure::Isolation)
         );
     }
 }

@@ -82,6 +82,23 @@ Mac 진단의 상한은 호스트당 4개입니다. `Memory`는 커널의 여유
 
 이 실험은 macOS에서 폐기 예정인 `/usr/bin/sandbox-exec`에 의존합니다. 제한을 적용하지 못하면 격리 없이 다시 실행하지 않습니다. 서명한 배포 앱의 App Sandbox 검증을 대체하지 않습니다.
 
+#### Mac에서 네이티브 모듈을 함께 배포하는 경우
+
+[OMP 19.8.2의 로더](https://github.com/can1357/oh-my-pi/blob/v19.8.2/packages/natives/native/loader-state.js#L893-L925)는 내장 모듈을 임시 홈에 풀어 로드하려고 합니다. 진단용 격리 정책은 쓰기 가능한 홈의 코드를 실행용으로 매핑하지 않습니다. 대신 개발자가 신뢰하는 설치 폴더에 OMP와 **같은 버전·아키텍처**의 모듈을 함께 배치하고 서명한 경우에만 아래 구성을 사용하세요.
+
+- Apple Silicon: [@oh-my-pi/pi-natives-darwin-arm64](https://registry.npmjs.org/@oh-my-pi%2fpi-natives-darwin-arm64/19.8.2)의 `pi_natives.darwin-arm64.node`
+- Intel: [@oh-my-pi/pi-natives-darwin-x64](https://registry.npmjs.org/@oh-my-pi%2fpi-natives-darwin-x64/19.8.2)의 `pi_natives.darwin-x64.node`
+
+```sh
+./scripts/check-macos.sh --probe-bundled
+./scripts/check-macos.sh --probe-bundled /absolute/omp
+cargo build --frozen -p cataly-host --features macos-bundled-omp
+```
+
+첫 검사는 테스트 전용 엔진을 사용합니다. 두 번째는 설치된 엔진과 모듈에 현재 Mac 아키텍처가 포함되어 있는지 확인하고 `codesign --verify --strict`로 서명을 검사한 뒤 실제 진단을 수행합니다. 이 검사는 서명자의 신뢰성이나 버전 일치를 보장하지 않습니다. 모듈과 실행 파일의 출처를 직접 확인하고 다른 쓰기 주체가 없도록 보호하세요. 호스트가 모듈을 받거나 서명하지 않습니다.
+
+`macos-bundled-omp`는 `macos-probe`를 포함하는 **호스트 전용** 기능입니다. 이 구성에서는 정확히 일치하는 모듈 파일 하나를 추가로 읽고 실행용으로 매핑할 수 있습니다. 링크·공동 쓰기 등 안전하지 않은 모듈은 거절합니다. 모듈이 없을 때에는 추가 권한 없이 기존 진단을 수행합니다. 진단 실패를 이유로 다른 설치본이나 덜 제한된 방식으로 재시도하지 않습니다.
+
 ### 새 화면에서 호스트 연결하기
 
 macOS와 Linux 모두 화면 쪽 Rust 패키지에는 `cataly-protocol`만 필요합니다. [offline_review.rs](crates/cataly-host/examples/offline_review.rs)는 GTK 없이 실행할 수 있는 예제입니다. 같은 빌드의 신뢰하는 `cataly-host` 절대 경로를 넘기세요. 프로젝트에서 지정한 실행 파일은 사용하지 마세요.
@@ -117,6 +134,8 @@ fn open(host: &Path, project: String) -> io::Result<Reply> {
 #### Rust를 직접 호출하지 않는 네이티브 클라이언트
 
 연결 전에는 신뢰하는 호스트의 `cataly-host capabilities`를 실행해 이 빌드의 기능을 확인할 수 있습니다. 출력은 JSON 한 줄입니다. `schema`는 목록 형식(1), `protocol`은 IPC 버전(2)입니다. `roles`에서 `supported`가 참인 항목만 표시하세요. `argument`는 `connect` 뒤에 오는 역할 이름, `args`와 `optional`은 순서대로 넘길 필수·선택 인수, `wire`는 첫 프레임의 역할 이름입니다. `hints`와 `standby`는 보조 소켓 지원 여부입니다. 이 명령은 OMP를 실행하지 않습니다. 실제 연결 협상, OS 격리 확인, 사용자 승인을 대신하지 않습니다.
+
+새 클라이언트는 `cataly-host capabilities --schema 2`로 협상 프레임 크기(`limits.opening`), 화면 원문 바이트 한도(`viewport`), 창 개수(`windows`), 세션 상한(`session_capacity`, 미지원 시 0)을 조회할 수 있습니다. 역할별 `diagnostic_policy`는 Linux의 `seccomp`·`landlock-seccomp`·`landlock-seccomp-bundled`, Mac의 `seatbelt`·`seatbelt-bundled` 또는 해당 없는 경우 `null`입니다. **빌드에 포함된 진단 방식이지 현재 작동 중인 보호나 모듈 로드 여부를 뜻하지 않습니다.** 기존 `capabilities` 출력과 IPC v2 프레임은 바뀌지 않습니다.
 
 Swift 등에서 직접 연결한다면 아래는 **읽기 전용 v2** 계약입니다. 앱이 신뢰하는 호스트와 `socketpair(AF_UNIX, SOCK_STREAM, 0, …)` 한 쌍을 사용합니다. 자식의 표준 입력에만 한쪽을 상속하고 부모에서는 그쪽을 닫으세요. 반대쪽 하나로 송수신합니다. 표준 출력·오류 파이프에 응답이 오지 않습니다. 실행 인수는 `connect files` 또는 `connect recovery /절대/기록폴더`입니다. 환경은 비우고 작업 폴더는 `/`로 설정합니다.
 
@@ -472,9 +491,16 @@ cargo run --locked -q -p cataly-host -- probe "$(command -v omp)"
 
 `Sessions`와 `Workspace`의 세션 한도는 기본 4개입니다. 첫 작업 전에 `SetCapacity`로 1~32개를 지정할 수 있습니다. 동시에 시작하는 엔진은 최대 4개입니다. 대기 중 닫은 세션은 실행하지 않습니다. 대기는 최대 70초이며, 순서가 오면 메모리를 다시 확인하고 엔진마다 8초 안에 시작을 확인합니다. 각 세션은 별도 홈과 작업 폴더를 사용하고 하위 프로세스 생성은 차단합니다. 목록은 마지막으로 확인한 상태를 보여 주며 새로고침할 때만 OMP에 다시 묻습니다. 연결이 끊긴 세션은 자동으로 재시작하지 않습니다.
 
-Linux `Workspace`에서 기동 순서를 기다린 진단은 메모리와 공간이 충분하면 `/dev/shm`의 개별 임시 홈을 사용합니다. OMP가 기동할 때마다 푸는 모듈의 디스크 쓰기를 줄이는 대신 세션이 살아 있는 동안 메모리를 더 씁니다. `/tmp`가 이미 메모리 파일 시스템이거나 실행이 제한된 경우, 또는 `/dev/shm`이 적합하지 않으면 기존 `/tmp`를 사용합니다. `/dev/shm`에서 기동에 실패하면 같은 연결의 이후 기동은 `/tmp`를 사용합니다. 이미 실행한 요청은 재시도하지 않습니다.
+Linux `Workspace`에서 기동 순서를 기다린 진단은 메모리와 공간이 충분하면 `/dev/shm`의 개별 임시 홈을 사용합니다. OMP가 기동할 때마다 푸는 모듈의 디스크 쓰기를 줄이는 대신 세션이 살아 있는 동안 메모리를 더 씁니다. `/tmp`가 이미 메모리 파일 시스템이거나 실행이 제한된 경우, 또는 `/dev/shm`이 적합하지 않으면 기존 `/tmp`를 사용합니다.
+
+처음에는 한 세션만 `/dev/shm`을 사용합니다. 그 세션에서 첫 상태 응답을 확인하기 전까지 나머지는 기다리지 않고 `/tmp`에서 기동합니다. 확인 전에 정상 종료하면 다음 세션에서 다시 판단합니다. `/dev/shm`에서 기동에 실패하면 같은 연결의 이후 기동은 `/tmp`를 사용합니다. 이미 실행한 요청은 재시도하지 않습니다.
 
 호스트를 강제 종료하면 `/dev/shm/cataly-probe-*`가 재부팅까지 메모리를 점유할 수 있습니다. 직접 정리할 때는 해당 세션과 엔진이 종료된 것을 먼저 확인하세요. 로그아웃 시 공유 메모리를 정리하는 시스템에서는 로그아웃 전에 세션을 닫으세요.
+
+**관리자가 OMP를 함께 배포하는 경우에만** `cargo build --release --frozen -p cataly-host --features linux-bundled-omp`를 선택할 수 있습니다. Linux `Workspace`에서 각 세션의 임시 홈은 그대로 분리하되, OMP가 세션마다 네이티브 모듈을 풀지 않고 설치된 파일 하나를 읽기 전용으로 사용할 수 있습니다. `Engine`, `Sessions`, 모델 실행 및 원본 변경 권한에는 영향을 주지 않습니다.
+
+- 실행 파일은 링크 없는 절대 경로의 `omp`여야 합니다. 전용 폴더에는 이 파일과 같은 버전의 `pi_natives.linux-x64.node` 또는 `pi_natives.linux-arm64.node`만 두세요. 두 파일과 모든 상위 폴더는 root 소유이고 그룹·기타 쓰기가 금지되어야 합니다. 엔진은 그룹과 기타 사용자 모두 읽고 실행할 수 있어야 하며 모듈은 양쪽 모두 읽을 수 있어야 합니다. 예: 엔진 `0755`, 모듈 `0644`. 하드 링크나 특수 권한 비트가 있는 파일은 대상이 아닙니다.
+- 호스트는 일반 사용자로 실행합니다. 조건이 맞지 않으면 모듈 접근을 추가로 허용하지 않고 기존 방식으로 시작합니다. 설치본을 선택한 뒤 격리나 기동에 실패해도 자동 재시도하지 않습니다. 호스트가 설치본을 다운로드하거나 버전·서명 일치를 보증하지 않습니다.
 
 변경 알림을 구독하면 목록을 주기적으로 조회할 필요가 없습니다. 여러 상태가 연달아 바뀌면 알림 하나로 합치고, 알림을 받으면 최신 목록을 다시 가져옵니다. 알림 수신이 느리거나 끊겨도 조회·새로고침·종료는 계속 사용할 수 있습니다.
 

@@ -17,7 +17,7 @@ use cataly_protocol::{Fault, Reply, Request, SessionInfo, SessionPhase};
 use changes::Changes;
 use std::io;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -37,7 +37,7 @@ struct Registry {
     changes: Changes,
     workspace: bool,
     #[cfg(target_os = "linux")]
-    scratch_failed: AtomicBool,
+    scratch: Mutex<cataly_core::session::ScratchGate>,
 }
 
 struct Control {
@@ -222,10 +222,12 @@ impl Slot {
 struct Scheduler {
     runtime: Runtime,
     starts: Arc<Semaphore>,
+    // Share the spelling only. Each launch still checks the actual installation.
+    engine: Arc<Path>,
 }
 
 impl Scheduler {
-    fn new() -> Result<Self, Fault> {
+    fn new(engine: &Path) -> Result<Self, Fault> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             // Darwin may set CLOEXEC after pipe creation. Serialize the short
@@ -242,6 +244,7 @@ impl Scheduler {
         Ok(Self {
             runtime,
             starts: Arc::new(Semaphore::new(CAPACITY)),
+            engine: Arc::from(engine),
         })
     }
 }
@@ -259,7 +262,7 @@ pub(crate) fn serve(
         changes: Changes::new(hints),
         workspace,
         #[cfg(target_os = "linux")]
-        scratch_failed: AtomicBool::new(false),
+        scratch: Mutex::default(),
     });
     let mut scheduler: Option<Scheduler> = None;
     let mut slots: Vec<Slot> = Vec::new();
@@ -477,10 +480,10 @@ fn dispatch(
             let info = control.info(&control.lock(), &end);
             let active = match scheduler {
                 Some(active) => active,
-                None => scheduler.insert(Scheduler::new()?),
+                None => scheduler.insert(Scheduler::new(engine)?),
             };
             let owner = active.runtime.spawn(run(
-                engine.to_owned(),
+                active.engine.clone(),
                 Completion(control.clone()),
                 active.starts.clone(),
                 Instant::now(),
@@ -528,31 +531,50 @@ const CONFINED: &[u8] = b"confined\n";
 pub(crate) fn exec(engine: &Path, session: &str, workspace: bool) {
     use std::io::Write;
     use std::os::unix::process::CommandExt;
-    if let Ok(home) = std::env::current_dir()
-        && (home.parent() == Some(Path::new("/tmp")) || (workspace && scratch::valid_home(&home)))
-        && home
+    let Ok(home) = std::env::current_dir() else {
+        return;
+    };
+    if !(home.parent() == Some(Path::new("/tmp")) || (workspace && scratch::valid_home(&home)))
+        || !home
             .file_name()
             .is_some_and(|s| s.as_encoded_bytes().starts_with(b"cataly-probe-"))
-        && cataly_core::valid_session(session)
-        && (!workspace
-            || (super::sandbox::require_stdio_only().is_ok()
-                && super::sandbox::confine(engine, &home).is_ok()))
-        && supervise::threads_only().is_ok()
-        && (if workspace {
-            supervise::deny_new_sockets()
-        } else {
-            supervise::restrict_sockets()
-        })
-        .is_ok()
+        || !cataly_core::valid_session(session)
     {
-        if workspace && io::stdout().lock().write_all(CONFINED).is_err() {
+        return;
+    }
+    let bundled = if workspace {
+        let Ok(granted) = super::sandbox::require_stdio_only()
+            .and_then(|()| super::sandbox::confine_workspace(engine, &home))
+        else {
+            return;
+        };
+        granted
+    } else {
+        false
+    };
+    if supervise::threads_only().is_err() {
+        return;
+    }
+    if workspace {
+        if supervise::deny_new_sockets().is_err()
+            || io::stdout().lock().write_all(CONFINED).is_err()
+        {
             return;
         }
-        let _ = prepare_diagnostic(engine, &home, session).into_std().exec();
+    } else if supervise::restrict_sockets().is_err() {
+        return;
     }
+    let _ = prepare_diagnostic(engine, &home, session, bundled)
+        .into_std()
+        .exec();
 }
 
-async fn run(engine: PathBuf, owner: Completion, starts: Arc<Semaphore>, admitted: Instant) -> End {
+async fn run(
+    engine: Arc<Path>,
+    owner: Completion,
+    starts: Arc<Semaphore>,
+    admitted: Instant,
+) -> End {
     // FIFO queue time is not engine startup time. A full registry can have
     // seven preceding waves of four. Only status probes queue here, never
     // an approval or a prompt. Close remains immediate even at saturation.
@@ -573,6 +595,7 @@ async fn run(engine: PathBuf, owner: Completion, starts: Arc<Semaphore>, admitte
     let mut permit = Some(permit);
     let deadline = Instant::now() + PROBE_BUDGET;
     let setup = owner.0.clone();
+    #[cfg(target_os = "linux")]
     let workspace = setup.registry.workspace;
     let started = tokio::task::spawn_blocking(move || {
         if setup.lock().phase() == Phase::Closing {
@@ -610,7 +633,7 @@ async fn run(engine: PathBuf, owner: Completion, starts: Arc<Semaphore>, admitte
                 } else {
                     "session-exec"
                 })
-                .arg(engine)
+                .arg(engine.as_ref())
                 .arg(&setup.id);
             command
         };
@@ -626,6 +649,10 @@ async fn run(engine: PathBuf, owner: Completion, starts: Arc<Semaphore>, admitte
         // A close may have arrived during filesystem setup. Commit the
         // launch only here, never hold the control lock over spawn.
         if !setup.lock().start() {
+            #[cfg(target_os = "linux")]
+            if scratch::selected(home.path()) {
+                setup.registry.scratch_gate().cancelled();
+            }
             home.close().map_err(|_| Failure::Cleanup)?;
             return Ok(None);
         }
@@ -640,7 +667,9 @@ async fn run(engine: PathBuf, owner: Completion, starts: Arc<Semaphore>, admitte
             Ok(child) => Ok(Some((home, child))),
             Err(cause) => {
                 #[cfg(target_os = "linux")]
-                setup.registry.failed_start(home.path());
+                if scratch::selected(home.path()) {
+                    setup.registry.scratch_gate().failed();
+                }
                 home.close().map_err(|_| Failure::Cleanup)?;
                 Err(End::from(cause))
             }
@@ -653,10 +682,25 @@ async fn run(engine: PathBuf, owner: Completion, starts: Arc<Semaphore>, admitte
         Ok(None) => return End::default(),
         Err(error) => return error,
     };
-    let result = drive(&mut child, &owner.0, deadline, workspace, &mut permit).await;
     #[cfg(target_os = "linux")]
-    if result.is_err() && permit.is_some() {
-        owner.0.registry.failed_start(home.path());
+    let scratch = scratch::selected(home.path());
+    let result = drive(
+        &mut child,
+        &owner.0,
+        deadline,
+        &mut permit,
+        #[cfg(target_os = "linux")]
+        scratch,
+    )
+    .await;
+    #[cfg(target_os = "linux")]
+    if scratch && permit.is_some() {
+        let mut gate = owner.0.registry.scratch_gate();
+        if result.is_err() {
+            gate.failed();
+        } else {
+            gate.cancelled();
+        }
     }
     let cleanup = async {
         if result.is_err() {
@@ -675,12 +719,12 @@ async fn drive(
     child: &mut Child,
     control: &Control,
     startup: Instant,
-    workspace: bool,
     permit: &mut Option<SemaphorePermit<'_>>,
+    #[cfg(target_os = "linux")] scratch: bool,
 ) -> Result<(), Failure> {
     let mut input = child.stdin.take();
     let mut reader = BufReader::new(child.stdout.take().ok_or(Failure::Spawn)?);
-    if workspace || cfg!(target_os = "macos") {
+    if control.registry.workspace || cfg!(target_os = "macos") {
         timeout_at(startup, supervise::expect_marker(&mut reader, CONFINED))
             .await
             .map_err(|_| Failure::Deadline)??;
@@ -748,6 +792,10 @@ async fn drive(
                     }
                     deadline = None;
                     drop(state);
+                    #[cfg(target_os = "linux")]
+                    if scratch && permit.is_some() {
+                        control.registry.scratch_gate().confirmed();
+                    }
                     drop(permit.take());
                     control.registry.changes.changed();
                 }

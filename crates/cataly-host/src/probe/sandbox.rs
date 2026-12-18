@@ -1,3 +1,6 @@
+#[cfg(feature = "linux-bundled-omp")]
+mod bundle;
+
 use landlock::{
     ABI, Access, AccessFs, BitFlags, CompatLevel, Compatible, PathBeneath, Ruleset, RulesetAttr,
     RulesetCreatedAttr, RulesetStatus,
@@ -57,16 +60,35 @@ fn regular_file(path: &Path) -> io::Result<File> {
 /// Irreversible for the calling thread and its descendants. Call only in the
 /// single-threaded exec worker, with a fresh private home and no inherited data FDs.
 pub(super) fn confine(engine: &Path, home: &Path) -> io::Result<()> {
-    restrict(regular_file(engine)?, home, None)
+    restrict(regular_file(engine)?, home, Workload::Worker)
+}
+
+/// Only Workspace may opt into a root-managed bundle. Once selected, a
+/// failed Landlock grant aborts the launch; never retry in a different mode.
+pub(super) fn confine_workspace(engine: &Path, home: &Path) -> io::Result<bool> {
+    #[cfg(feature = "linux-bundled-omp")]
+    if let Some((program, addon)) = bundle::open(engine) {
+        restrict(program, home, Workload::Bundle(addon))?;
+        return Ok(true);
+    }
+    confine(engine, home)?;
+    Ok(false)
+}
+
+enum Workload<'a> {
+    Worker,
+    #[cfg(feature = "linux-bundled-omp")]
+    Bundle(File),
+    Check(&'a Path),
 }
 
 /// No writable tree and no procfs access for a snapshot check. The caller
 /// executes the same pinned tool after privilege and syscall restrictions.
 pub(super) fn confine_copy(tool: &File, tool_path: &Path, workspace: &Path) -> io::Result<()> {
-    restrict(tool.try_clone()?, workspace, Some(tool_path))
+    restrict(tool.try_clone()?, workspace, Workload::Check(tool_path))
 }
 
-fn restrict(engine: File, home: &Path, check_tool: Option<&Path>) -> io::Result<()> {
+fn restrict(engine: File, home: &Path, workload: Workload<'_>) -> io::Result<()> {
     let home = File::options()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -87,6 +109,16 @@ fn restrict(engine: File, home: &Path, check_tool: Option<&Path>) -> io::Result<
     };
     let executable = AccessFs::ReadFile | AccessFs::Execute;
     allow(engine, executable)?;
+    let check_tool = match workload {
+        Workload::Check(path) => Some(path),
+        Workload::Worker => None,
+        #[cfg(feature = "linux-bundled-omp")]
+        Workload::Bundle(addon) => {
+            // dlopen needs ReadFile, not directory listing or execve.
+            allow(addon, AccessFs::ReadFile.into())?;
+            None
+        }
+    };
     let mut workspace = AccessFs::ReadDir | AccessFs::ReadFile;
     if check_tool.is_none() {
         workspace |= AccessFs::WriteFile
@@ -209,6 +241,112 @@ mod tests {
         });
         assert_eq!(fs::read(&sibling).unwrap(), b"outside");
         fs::write(&sibling, b"parent").unwrap();
+    }
+
+    #[cfg(all(
+        feature = "linux-bundled-omp",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn bundled_grant_is_read_only_and_name_replacement_cannot_inherit_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let engine = dir.path().join("omp");
+        let addon = dir.path().join(bundle::ADDON);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&engine, "engine").unwrap();
+        fs::write(&addon, "addon").unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&addon, fs::Permissions::from_mode(0o600)).unwrap();
+        let (program, library) = bundle::open_fixture(dir.path()).unwrap();
+        let old = dir.path().join("old");
+        fs::rename(&addon, &old).unwrap();
+        fs::write(&addon, "replacement").unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                restrict(program, home.path(), Workload::Bundle(library)).unwrap();
+                assert_eq!(fs::read(&old).unwrap(), b"addon");
+                assert_eq!(fs::read(&engine).unwrap(), b"engine");
+                assert_eq!(
+                    fs::read(&addon).unwrap_err().kind(),
+                    ErrorKind::PermissionDenied
+                );
+                assert_eq!(
+                    fs::write(&old, "changed").unwrap_err().kind(),
+                    ErrorKind::PermissionDenied
+                );
+                assert_eq!(
+                    fs::read_dir(dir.path()).unwrap_err().kind(),
+                    ErrorKind::PermissionDenied
+                );
+            });
+        });
+        assert_eq!(fs::read(old).unwrap(), b"addon");
+        assert_eq!(fs::read(addon).unwrap(), b"replacement");
+    }
+
+    // Run the actual RPC exchange without installing a root-owned test pair.
+    // Only the test anchor/owner changes. Production never accepts this env.
+    #[cfg(feature = "linux-bundled-omp")]
+    #[test]
+    #[ignore = "requires CATALY_TEST_OMP_BUNDLE: dedicated, trusted, developer-owned directory"]
+    fn live_native_bundle() {
+        use crate::probe::{PROBE_BUDGET, prepare_diagnostic, private_home, session_id, supervise};
+        use std::os::unix::process::CommandExt;
+        let dir = std::path::PathBuf::from(std::env::var_os("CATALY_TEST_OMP_BUNDLE").unwrap());
+        assert!(dir.is_absolute());
+        let engine = dir.join("omp");
+        if let Ok(session) = std::env::var("CATALY_BUNDLE_CHILD") {
+            let home = std::env::current_dir().unwrap();
+            assert!(cataly_core::valid_session(&session));
+            assert!(
+                home.parent() == Some(Path::new("/tmp"))
+                    && home
+                        .file_name()
+                        .unwrap()
+                        .as_encoded_bytes()
+                        .starts_with(b"cataly-probe-")
+            );
+            // libtest's own banner is discarded. Only the engine owns stdout.
+            rustix::stdio::dup2_stdout(io::stderr()).unwrap();
+            rustix::stdio::dup2_stderr(File::options().write(true).open("/dev/null").unwrap())
+                .unwrap();
+            require_stdio_only().unwrap();
+            let (program, library) = bundle::open_fixture(&dir).unwrap();
+            restrict(program, &home, Workload::Bundle(library)).unwrap();
+            supervise::threads_only().unwrap();
+            supervise::deny_new_sockets().unwrap();
+            panic!(
+                "{}",
+                prepare_diagnostic(&engine, &home, &session, true)
+                    .into_std()
+                    .exec()
+            );
+        }
+        let session = session_id().unwrap();
+        let home = private_home().unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .env_clear()
+            .current_dir(home.path())
+            .env("CATALY_TEST_OMP_BUNDLE", &dir)
+            .env("CATALY_BUNDLE_CHILD", &session)
+            .args(["-c", "exec \"$@\" 2>&1 >/dev/null", "probe"])
+            .arg(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(format!("{module}::live_native_bundle"))
+            .args(["--ignored", "--test-threads=1", "--nocapture"]);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(supervise::run(command, &session, PROBE_BUDGET, None))
+            .unwrap();
+        assert!(!home.path().join(".omp/natives").try_exists().unwrap());
+        home.close().unwrap();
     }
 
     #[test]

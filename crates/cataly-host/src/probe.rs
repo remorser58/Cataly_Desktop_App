@@ -319,7 +319,7 @@ fn execute_in(
     #[cfg(target_os = "macos")]
     let command = darwin::command(engine, home, session)?;
     #[cfg(target_os = "linux")]
-    let command = prepare_diagnostic(engine, home, session);
+    let command = prepare_diagnostic(engine, home, session, false);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -403,10 +403,15 @@ pub(crate) enum Profile {
 }
 
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
-fn prepare_diagnostic(engine: &Path, home: &Path, session: &str) -> Command {
+fn prepare_diagnostic(engine: &Path, home: &Path, session: &str, bundled: bool) -> Command {
     // Avoid optimizing cold RPC setup across a burst of Bun processes.
     // Model turns, even a user-defined model named "offline", never use this.
     let mut command = prepare(engine, home, session, crate::rpc::MODEL, Profile::Ephemeral);
+    // The granted sibling is OMP's last native-loader candidate. A path
+    // below a regular file cannot be populated or reused as a writable cache.
+    if bundled {
+        command.env("PI_NATIVES_DIR", engine.join("natives"));
+    }
     #[cfg(target_os = "linux")]
     command.env("BUN_JSC_useDFGJIT", "0");
     #[cfg(target_os = "macos")]

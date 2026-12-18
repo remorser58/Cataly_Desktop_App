@@ -12,6 +12,49 @@ pub enum Phase {
     Lost,
 }
 
+/// A mount can look usable while the engine is unable to load code there.
+/// Allow one unproven start per connection, not one per concurrent worker.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub enum ScratchGate {
+    #[default]
+    Untried,
+    Trying,
+    Enabled,
+    Disabled,
+}
+
+impl ScratchGate {
+    /// A refusal means use the ordinary location now, never wait or retry.
+    pub fn begin(&mut self) -> bool {
+        match self {
+            Self::Untried => {
+                *self = Self::Trying;
+                true
+            }
+            Self::Enabled => true,
+            Self::Trying | Self::Disabled => false,
+        }
+    }
+
+    /// Only a matched first state response proves that the engine loaded.
+    /// Other concurrent starts cannot undo a failure on this connection.
+    pub fn confirmed(&mut self) {
+        if *self == Self::Trying {
+            *self = Self::Enabled;
+        }
+    }
+
+    pub fn cancelled(&mut self) {
+        if *self == Self::Trying {
+            *self = Self::Untried;
+        }
+    }
+
+    pub fn failed(&mut self) {
+        *self = Self::Disabled;
+    }
+}
+
 /// Phase and revision of one session. Intentionally neither `Clone` nor `Copy`.
 #[derive(Debug)]
 pub struct Session {
@@ -90,6 +133,29 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_fanout_requires_confirmation_and_never_revives_after_failure() {
+        let mut gate = ScratchGate::default();
+        assert!(gate.begin());
+        assert!(!gate.begin());
+        gate.cancelled();
+        assert!(gate.begin());
+        assert!(!gate.begin());
+        gate.confirmed();
+        assert!(gate.begin() && gate.begin());
+        gate.cancelled();
+        assert!(gate.begin());
+        gate.failed();
+        gate.confirmed();
+        gate.cancelled();
+        assert!(!gate.begin());
+
+        let mut rejected = ScratchGate::default();
+        assert!(rejected.begin());
+        rejected.failed();
+        assert!(!rejected.begin());
+    }
 
     #[test]
     fn queued_close_never_grants_a_launch() {
