@@ -1,0 +1,575 @@
+//! A single private connection owns the registry. Each task owns its OMP
+//! pipes and waits only on its own child; never call wait(-1) in this role.
+
+pub(super) mod changes;
+use super::{Failure, PROBE_BUDGET, prepare, private_home, session_id, supervise};
+use crate::rpc::{self, Expected, Signal};
+use cataly_core::session::{Phase, Session};
+use cataly_protocol::{Fault, Reply, Request, SessionInfo, SessionPhase};
+use changes::Changes;
+use std::io;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::process::Child;
+use tokio::runtime::Runtime;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep_until, timeout_at};
+
+const CAPACITY: usize = cataly_protocol::TURN_LIMIT;
+const CLOSE_BUDGET: Duration = Duration::from_secs(2);
+
+struct Control {
+    id: String,
+    state: Mutex<Session>,
+    // At most one refresh is in flight. Close supersedes an undelivered refresh.
+    wake: Notify,
+    changes: Arc<Changes>,
+    done: AtomicBool,
+}
+
+// Dropped as the owner exits, including on panic. An awakened reader might
+// get here before Tokio marks the JoinHandle finished. Publish our own flag
+// first so that it will join and collect the result, never miss the final edge.
+struct Completion(Arc<Control>);
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        self.0.done.store(true, Ordering::Release);
+        self.0.changes.changed();
+    }
+}
+
+impl Control {
+    fn lock(&self) -> MutexGuard<'_, Session> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn info(&self, state: &Session, end: &End) -> SessionInfo {
+        SessionInfo {
+            id: self.id.clone(),
+            cause: end.cause,
+            cleanup_failed: end.cleanup_failed,
+            revision: state.revision(),
+            phase: match state.phase() {
+                Phase::Opening => SessionPhase::Opening,
+                Phase::Ready => SessionPhase::Ready,
+                Phase::Checking => SessionPhase::Checking,
+                Phase::Closing => SessionPhase::Closing,
+                Phase::Closed => SessionPhase::Closed,
+                Phase::Lost => SessionPhase::Lost,
+            },
+        }
+    }
+}
+
+// Terminal outcome of a session: the first fault observed, plus whether cleanup was unconfirmed.
+#[derive(Default, Debug)]
+struct End {
+    cause: Option<Fault>,
+    cleanup_failed: bool,
+}
+
+impl End {
+    // The exchange cause takes precedence; a cleanup failure only fills an empty cause.
+    fn from_results(exchange: Result<(), Failure>, cleanup: Result<(), Failure>) -> Self {
+        let mut end = exchange.map_or_else(Self::from, |()| Self::default());
+        if cleanup.is_err() {
+            end.cause.get_or_insert(Fault::Cleanup);
+            end.cleanup_failed = true;
+        }
+        end
+    }
+}
+
+impl From<Failure> for End {
+    fn from(failure: Failure) -> Self {
+        let cleanup_failed = matches!(failure, Failure::Cleanup);
+        let cause = match failure {
+            Failure::Missing => Fault::Missing,
+            Failure::Spawn | Failure::Io | Failure::Terminal | Failure::Cancellation => {
+                Fault::Unavailable
+            }
+            Failure::Profile | Failure::Isolation => Fault::Isolation,
+            Failure::Deadline => Fault::Deadline,
+            Failure::Protocol | Failure::Truncated | Failure::Oversize => Fault::Protocol,
+            Failure::Storage => Fault::Storage,
+            Failure::Exit => Fault::Exited,
+            Failure::Cleanup => Fault::Cleanup,
+            Failure::Denied | Failure::ProviderHold(_) => Fault::Denied,
+        };
+        Self {
+            cause: Some(cause),
+            cleanup_failed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod end_tests {
+    use super::*;
+
+    #[test]
+    fn end_from_results_keeps_first_cause_and_flags_cleanup() {
+        let both = End::from_results(Err(Failure::Storage), Err(Failure::Cleanup));
+        assert_eq!(
+            (both.cause, both.cleanup_failed),
+            (Some(Fault::Storage), true)
+        );
+        let only = End::from_results(Ok(()), Err(Failure::Cleanup));
+        assert_eq!(
+            (only.cause, only.cleanup_failed),
+            (Some(Fault::Cleanup), true)
+        );
+        let ok = End::from_results(Ok(()), Ok(()));
+        assert_eq!((ok.cause, ok.cleanup_failed), (None, false));
+    }
+}
+
+struct Slot {
+    control: Arc<Control>,
+    owner: Option<JoinHandle<End>>,
+    end: End,
+}
+
+impl Slot {
+    // The snapshot becomes immutable only after the cleanup outcome is known.
+    fn join(&mut self, runtime: &Runtime) {
+        if let Some(owner) = self.owner.take() {
+            self.end = runtime.block_on(owner).unwrap_or(End {
+                cause: Some(Fault::Unavailable),
+                cleanup_failed: true,
+            });
+            self.control.lock().finish(self.end.cause.is_none());
+        }
+    }
+
+    fn snapshot(&self) -> SessionInfo {
+        self.control.info(&self.control.lock(), &self.end)
+    }
+}
+
+pub(crate) fn serve(
+    engine: &Path,
+    channel: &UnixStream,
+    hints: Option<UnixStream>,
+    workspace: bool,
+) -> io::Result<()> {
+    let mut views = crate::ipc::windows::Windows::default();
+    let mut limit = CAPACITY;
+    let changes = Arc::new(Changes::new(hints));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(CAPACITY)
+        .enable_io()
+        .enable_time()
+        .build()?;
+    let mut slots: Vec<Slot> = Vec::with_capacity(CAPACITY);
+    let result = crate::ipc::serve_requests(channel, |request, id| {
+        if let Request::SetCapacity { jobs } = request {
+            limit = crate::ipc::capacity(jobs, !slots.is_empty())?;
+            return Ok(Reply::Capacity { jobs });
+        }
+        if matches!(request, Request::OpenSession) && slots.len() >= limit {
+            return Err(Fault::Capacity);
+        }
+        // The project never crosses the worker boundary. Opening or comparing
+        // files cannot spawn an engine, and worker loss cannot discard a review.
+        if workspace
+            && matches!(
+                request,
+                Request::OpenWindow
+                    | Request::CloseWindow { .. }
+                    | Request::InWindow { .. }
+                    | Request::OpenTranscript { .. }
+                    | Request::OpenExcerpts { .. }
+                    | Request::OpenBranchExcerpts { .. }
+                    | Request::Pieces { .. }
+                    | Request::ListBranches { .. }
+                    | Request::BranchPage { .. }
+                    | Request::OpenBranch { .. }
+                    | Request::CloseBranches { .. }
+                    | Request::CloseTranscript { .. }
+                    | Request::Text { .. }
+                    | Request::Open { .. }
+                    | Request::List { .. }
+                    | Request::Preview { .. }
+                    | Request::Page { .. }
+                    | Request::Baseline { .. }
+                    | Request::Compare { .. }
+                    | Request::ReadReview { .. }
+                    | Request::ReleaseReview { .. }
+                    | Request::PrepareReview { .. }
+                    | Request::VerifyReview { .. }
+            )
+        {
+            return views.dispatch(request, id, |project, _, request| {
+                if matches!(request, Request::RecoverReview { .. }) {
+                    return Err(Fault::Denied);
+                }
+                crate::ipc::files(project, request, id)
+            });
+        }
+        // Arm before even collecting finished tasks. A concurrent transition
+        // is either visible in this snapshot or produces a new wakeup (or both).
+        if matches!(request, Request::WatchSessions) {
+            changes.arm()?;
+        }
+        for slot in &mut slots {
+            if slot.owner.is_some() && slot.control.done.load(Ordering::Acquire) {
+                slot.join(&runtime);
+            }
+        }
+        dispatch(&runtime, engine, &mut slots, &changes, request, workspace)
+    });
+    // Signal all owners before waiting on any of them, even for malformed IPC.
+    for slot in &slots {
+        if slot.control.lock().close() {
+            slot.control.wake.notify_one();
+        }
+    }
+    for slot in &mut slots {
+        slot.join(&runtime);
+    }
+    if slots.iter().any(|s| s.end.cleanup_failed) {
+        return Err(io::Error::other("session cleanup failed"));
+    }
+    result
+}
+
+pub(super) fn admit_one() -> Result<(), Fault> {
+    admit(&[], super::memory::available)
+}
+
+fn admit(slots: &[Slot], measure: impl FnOnce() -> io::Result<u64>) -> Result<(), Fault> {
+    if slots.len() >= cataly_protocol::MAX_JOBS {
+        return Err(Fault::Capacity);
+    }
+    let mut starting = 0;
+    // Snapshot outstanding starts *before* sampling. A confirmation during
+    // the read can only make the estimate more conservative. No lock spans I/O.
+    for slot in slots {
+        if slot.end.cleanup_failed {
+            return Err(Fault::Cleanup);
+        }
+        if slot.owner.is_some() && slot.control.lock().revision() == 0 {
+            starting += 1;
+        }
+    }
+    reserve(starting, true, measure)
+}
+
+pub(super) fn reserve(
+    starting: usize,
+    new_worker: bool,
+    measure: impl FnOnce() -> io::Result<u64>,
+) -> Result<(), Fault> {
+    let available = measure().map_err(|_| Fault::MemoryUnknown)?;
+    if !cataly_core::pressure::allows(Some(available), starting, new_worker) {
+        return Err(Fault::MemoryPressure);
+    }
+    Ok(())
+}
+
+#[test]
+fn admission_keeps_a_closing_start_reserved_until_reaped() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut slots = [Slot {
+        control: Arc::new(Control {
+            id: String::from("starting"),
+            state: Mutex::default(),
+            wake: Notify::new(),
+            changes: Arc::default(),
+            done: AtomicBool::new(false),
+        }),
+        owner: Some(runtime.spawn(async { End::default() })),
+        end: End::default(),
+    }];
+    use cataly_core::pressure::{HEADROOM, PER_STARTING};
+    let one = HEADROOM + PER_STARTING;
+    assert_eq!(admit(&slots, || Ok(one)), Err(Fault::MemoryPressure));
+    assert_eq!(admit(&slots, || Ok(one + PER_STARTING)), Ok(()));
+    assert!(slots[0].control.lock().close());
+    assert_eq!(admit(&slots, || Ok(one)), Err(Fault::MemoryPressure));
+    slots[0].join(&runtime);
+    assert_eq!(
+        admit(&slots, || Err(io::ErrorKind::PermissionDenied.into())),
+        Err(Fault::MemoryUnknown)
+    );
+    assert_eq!(admit(&slots, || Ok(one - 1)), Err(Fault::MemoryPressure));
+    assert_eq!(admit(&slots, || Ok(one)), Ok(()));
+}
+
+fn dispatch(
+    runtime: &Runtime,
+    engine: &Path,
+    slots: &mut Vec<Slot>,
+    changes: &Arc<Changes>,
+    request: Request,
+    workspace: bool,
+) -> Result<Reply, Fault> {
+    let index_of = |id: &str| {
+        slots
+            .iter()
+            .position(|s| s.control.id == id)
+            .ok_or(Fault::UnknownSession)
+    };
+    let (id, closing) = match request {
+        Request::Sessions | Request::WatchSessions => {
+            return Ok(Reply::Sessions(slots.iter().map(Slot::snapshot).collect()));
+        }
+        Request::AcknowledgeSession(seen) => {
+            let index = index_of(&seen.id)?;
+            let slot = &slots[index];
+            if slot.owner.is_some() {
+                return Err(Fault::Busy);
+            }
+            if slot.end.cleanup_failed {
+                return Err(Fault::Cleanup);
+            }
+            if slot.snapshot() != seen {
+                return Err(Fault::Changed);
+            }
+            slots.remove(index);
+            changes.changed();
+            return Ok(Reply::Acknowledged { id: seen.id });
+        }
+        Request::OpenSession => {
+            admit(slots, super::memory::available)?;
+            if workspace {
+                let metadata = engine.metadata().map_err(|error| match error.kind() {
+                    io::ErrorKind::NotFound => Fault::Missing,
+                    _ => Fault::Unavailable,
+                })?;
+                if !metadata.is_file() {
+                    return Err(Fault::Denied);
+                }
+            }
+            let control = Arc::new(Control {
+                id: session_id().map_err(|_| Fault::Unavailable)?,
+                state: Mutex::default(),
+                wake: Notify::new(),
+                changes: changes.clone(),
+                done: AtomicBool::new(false),
+            });
+            let end = End::default();
+            let info = control.info(&control.lock(), &end);
+            let owner = runtime.spawn(run(
+                engine.to_owned(),
+                Completion(control.clone()),
+                workspace,
+            ));
+            slots.push(Slot {
+                control,
+                owner: Some(owner),
+                end,
+            });
+            changes.changed();
+            return Ok(Reply::Session(info));
+        }
+        Request::RefreshSession { id } => (id, false),
+        Request::CloseSession { id } => (id, true),
+        _ => return Err(Fault::Denied),
+    };
+    let slot = &slots[index_of(&id)?];
+    let control = &slot.control;
+    let mut state = control.lock();
+    if closing && (slot.owner.is_none() || state.phase() == Phase::Closing) {
+        return Ok(Reply::Session(control.info(&state, &slot.end)));
+    }
+    let changed = if closing {
+        state.close()
+    } else {
+        state.refresh()
+    };
+    if !changed {
+        return Err(Fault::Busy);
+    }
+    let info = control.info(&state, &slot.end);
+    drop(state);
+    control.wake.notify_one();
+    changes.changed();
+    Ok(Reply::Session(info))
+}
+
+const CONFINED: &[u8] = b"confined\n";
+
+// The manager must still be able to start other sessions. Install the
+// irreversible process filter in a fresh child and replace it in-place with
+// OMP, preserving the manager's child PID and both RPC pipes.
+pub(crate) fn exec(engine: &Path, session: &str, workspace: bool) {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    if let Ok(home) = std::env::current_dir()
+        && home.parent() == Some(Path::new("/tmp"))
+        && home
+            .file_name()
+            .is_some_and(|s| s.as_encoded_bytes().starts_with(b"cataly-probe-"))
+        && cataly_core::valid_session(session)
+        && (!workspace
+            || (super::sandbox::require_stdio_only().is_ok()
+                && super::sandbox::confine(engine, &home).is_ok()))
+        && supervise::threads_only().is_ok()
+        && (if workspace {
+            supervise::deny_new_sockets()
+        } else {
+            supervise::restrict_sockets()
+        })
+        .is_ok()
+    {
+        if workspace && io::stdout().lock().write_all(CONFINED).is_err() {
+            return;
+        }
+        let _ = prepare(
+            engine,
+            &home,
+            session,
+            rpc::MODEL,
+            super::Profile::Ephemeral,
+        )
+        .into_std()
+        .exec();
+    }
+}
+
+async fn run(engine: PathBuf, owner: Completion, workspace: bool) -> End {
+    let deadline = Instant::now() + PROBE_BUDGET;
+    let setup = owner.0.clone();
+    let started = tokio::task::spawn_blocking(move || {
+        let home = private_home()?;
+        let mut command = tokio::process::Command::new("/proc/self/exe");
+        command
+            .env_clear()
+            .current_dir(home.path())
+            .arg(if workspace {
+                "workspace-exec"
+            } else {
+                "session-exec"
+            })
+            .arg(engine)
+            .arg(&setup.id);
+        let child = supervise::piped(command)
+            .spawn()
+            .map_err(|_| Failure::Spawn)?;
+        Ok::<_, Failure>((home, child))
+    })
+    .await
+    .unwrap_or(Err(Failure::Cleanup));
+    let (home, mut child) = match started {
+        Ok(pair) => pair,
+        Err(error) => return error.into(),
+    };
+    let result = drive(&mut child, &owner.0, deadline, workspace).await;
+    let cleanup = async {
+        if result.is_err() {
+            supervise::cleanup(&mut child).await?;
+        }
+        tokio::task::spawn_blocking(move || home.close())
+            .await
+            .map_err(|_| Failure::Cleanup)?
+            .map_err(|_| Failure::Cleanup)
+    }
+    .await;
+    End::from_results(result, cleanup)
+}
+
+async fn drive(
+    child: &mut Child,
+    control: &Control,
+    startup: Instant,
+    workspace: bool,
+) -> Result<(), Failure> {
+    let mut input = child.stdin.take();
+    let mut reader = BufReader::new(child.stdout.take().ok_or(Failure::Spawn)?);
+    if workspace {
+        use tokio::io::AsyncReadExt;
+        let mut marker = [0; CONFINED.len()];
+        timeout_at(startup, reader.read_exact(&mut marker))
+            .await
+            .map_err(|_| Failure::Deadline)?
+            .map_err(|_| Failure::Isolation)?;
+        if marker != CONFINED {
+            return Err(Failure::Isolation);
+        }
+    }
+    let mut line = Vec::new();
+    let mut ready = false;
+    let mut pending = String::new();
+    let mut request = String::new();
+    let mut deadline = Some(startup);
+    loop {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Failure::Deadline);
+        }
+        tokio::select! {
+            biased;
+            _ = control.wake.notified(), if input.is_some() => {
+                let (phase, revision) = {
+                    let state = control.lock();
+                    (state.phase(), state.revision())
+                };
+                match phase {
+                    Phase::Closing => {
+                        drop(input.take());
+                        deadline = Some(Instant::now() + CLOSE_BUDGET);
+                    }
+                    Phase::Checking => {
+                        use std::fmt::Write;
+                        write!(pending, "state-{revision}").map_err(|_| Failure::Protocol)?;
+                        request.clear();
+                        writeln!(request, "{{\"type\":\"get_state\",\"id\":\"{pending}\"}}").map_err(|_| Failure::Protocol)?;
+                        let until = Instant::now() + PROBE_BUDGET;
+                        let pipe = input.as_mut().ok_or(Failure::Io)?;
+                        timeout_at(until, pipe.write_all(request.as_bytes())).await.map_err(|_| Failure::Deadline)?.map_err(|_| Failure::Io)?;
+                        deadline = Some(until);
+                    }
+                    _ => return Err(Failure::Protocol),
+                }
+                continue;
+            }
+            _ = async { if let Some(d) = deadline { sleep_until(d).await } }, if deadline.is_some() => return Err(Failure::Deadline),
+            frame = supervise::read_frame(&mut reader, &mut line) => {
+                if !frame? {
+                    if input.is_some() { return Err(Failure::Exit); }
+                    return supervise::wait_success(child, deadline.ok_or(Failure::Protocol)?).await;
+                }
+            }
+        }
+        match rpc::decode(&line, &control.id, Expected::Probe(&pending)) {
+            Ok(Signal::Ready) if !ready => {
+                ready = true;
+                if let Some(pipe) = &mut input {
+                    timeout_at(startup, pipe.write_all(rpc::GET_STATE))
+                        .await
+                        .map_err(|_| Failure::Deadline)?
+                        .map_err(|_| Failure::Io)?;
+                    pending.push_str("probe");
+                }
+            }
+            Ok(Signal::Session) => {
+                pending.clear();
+                let mut state = control.lock();
+                if state.phase() != Phase::Closing {
+                    if !state.confirmed() {
+                        return Err(Failure::Protocol);
+                    }
+                    deadline = None;
+                    drop(state);
+                    control.changes.changed();
+                }
+            }
+            Ok(Signal::Ignore) if ready => {}
+            Ok(Signal::StorageFailed) => return Err(Failure::Storage),
+            _ => return Err(Failure::Protocol),
+        }
+        line.clear();
+    }
+}
