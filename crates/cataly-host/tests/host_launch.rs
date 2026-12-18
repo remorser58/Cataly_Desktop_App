@@ -211,7 +211,9 @@ fn macos_rejects_unavailable_roles_before_even_resolving_the_host() {
                     receipt: None,
                 },
             ),
+            #[cfg(not(feature = "macos-probe"))]
             (HostRole::Sessions, HostLaunch::Sessions { engine }),
+            #[cfg(not(feature = "macos-probe"))]
             (HostRole::Workspace, HostLaunch::Workspace { engine }),
             (HostRole::Local, local(false)),
             (HostRole::LocalHistory, local(true)),

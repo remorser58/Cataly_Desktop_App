@@ -250,10 +250,7 @@ impl HostLaunch<'_> {
                     .arg(absolute(records)?);
             }
         }
-        let (hints, output) = channel(matches!(
-            self,
-            Self::Sessions { .. } | Self::Workspace { .. } | Self::Local { .. }
-        ))?;
+        let (hints, output) = channel(role.uses_hints())?;
         let (standby, error) = channel(matches!(self, Self::Local { standby: true, .. }))?;
         let budget = Duration::from_secs(if role == HostRole::Engine { 14 } else { 5 });
         let connection =

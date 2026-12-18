@@ -28,14 +28,22 @@ impl HostRole {
     pub fn supported_here(self) -> bool {
         match self {
             Self::Files | Self::Recovery => cfg!(any(target_os = "linux", target_os = "macos")),
-            Self::Engine => cfg!(any(
+            Self::Engine | Self::Sessions | Self::Workspace => cfg!(any(
                 target_os = "linux",
                 all(target_os = "macos", feature = "macos-probe")
             )),
-            Self::Sessions | Self::Workspace | Self::Local | Self::LocalHistory => {
-                cfg!(target_os = "linux")
-            }
+            Self::Local | Self::LocalHistory => cfg!(target_os = "linux"),
         }
+    }
+
+    /// Whether a native launcher supplies a separate notification socket.
+    /// The negotiated response, not this build preference, controls its use.
+    pub fn uses_hints(self) -> bool {
+        cfg!(target_os = "linux")
+            && matches!(
+                self,
+                Self::Sessions | Self::Workspace | Self::Local | Self::LocalHistory
+            )
     }
 
     pub(super) fn check_platform(self) -> io::Result<()> {

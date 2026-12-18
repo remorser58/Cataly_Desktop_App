@@ -34,6 +34,9 @@ fn replay(role: &str, root: &Path, fixture: &str) {
     host.env_clear().current_dir("/").args(["connect", role]);
     if matches!(role, "engine" | "recovery") {
         host.arg(root);
+    } else if role == "workspace" {
+        // No hint socket or usable engine. File operations must be independent.
+        host.arg(root.join("missing-omp")).stdout(Stdio::null());
     }
     let mut child = host
         .stdin(Stdio::from(OwnedFd::from(peer)))
@@ -107,6 +110,19 @@ fn recovery_v2_native_client() {
         "recovery",
         &root,
         include_str!("fixtures/recovery-v2.jsonl"),
+    );
+}
+
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+#[test]
+fn workspace_v2_native_client_without_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("note.txt"), "한글\r\n").unwrap();
+    replay(
+        "workspace",
+        &root,
+        include_str!("fixtures/workspace-v2.jsonl"),
     );
 }
 

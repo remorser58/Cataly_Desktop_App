@@ -1,26 +1,15 @@
-//! Memory admission and notifications for the standard Linux unified mount.
-//! Hidden ancestor limits cannot be inferred inside a cgroup namespace.
-
+//! On-demand platform estimates for admission. Only Linux installs a monitor.
+#[cfg(any(target_os = "macos", test))]
+mod darwin;
+#[cfg(target_os = "linux")]
 mod notify;
-
+#[cfg(target_os = "macos")]
+pub(super) use darwin::available;
+#[cfg(target_os = "linux")]
 pub(crate) use notify::Watch;
 
 use cataly_core::pressure::{Pressure, Sample};
 use cataly_protocol::{MemoryLevel, Reply};
-use std::fs;
-use std::io::{self, ErrorKind};
-use std::path::Path;
-
-const MEMBERSHIP: &str = "/proc/self/cgroup";
-const ROOT: &str = "/sys/fs/cgroup";
-
-pub(super) fn available() -> io::Result<u64> {
-    measure(
-        Path::new("/proc/meminfo"),
-        Path::new(MEMBERSHIP),
-        Path::new(ROOT),
-    )
-}
 
 pub(super) fn snapshot(starting: usize, watching: bool) -> Reply {
     let available = available().ok();
@@ -41,6 +30,29 @@ pub(super) fn snapshot(starting: usize, watching: bool) -> Reply {
     }
 }
 
+// Hidden ancestor limits cannot be inferred inside a cgroup namespace.
+#[cfg(target_os = "linux")]
+use std::{
+    fs,
+    io::{self, ErrorKind},
+    path::Path,
+};
+
+#[cfg(target_os = "linux")]
+const MEMBERSHIP: &str = "/proc/self/cgroup";
+#[cfg(target_os = "linux")]
+const ROOT: &str = "/sys/fs/cgroup";
+
+#[cfg(target_os = "linux")]
+pub(super) fn available() -> io::Result<u64> {
+    measure(
+        Path::new("/proc/meminfo"),
+        Path::new(MEMBERSHIP),
+        Path::new(ROOT),
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn measure(meminfo: &Path, membership: &Path, root: &Path) -> io::Result<u64> {
     let mut best = mem_available(&fs::read_to_string(meminfo)?)?;
     hierarchy(membership, root, |dir| {
@@ -52,6 +64,7 @@ fn measure(meminfo: &Path, membership: &Path, root: &Path) -> io::Result<u64> {
     Ok(best)
 }
 
+#[cfg(target_os = "linux")]
 fn hierarchy(
     membership: &Path,
     root: &Path,
@@ -68,6 +81,7 @@ fn hierarchy(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn mem_available(text: &str) -> io::Result<u64> {
     let kb = text
         .lines()
@@ -79,6 +93,7 @@ fn mem_available(text: &str) -> io::Result<u64> {
         .ok_or_else(|| invalid("MemAvailable overflow"))
 }
 
+#[cfg(target_os = "linux")]
 fn unified_path(text: &str) -> io::Result<&str> {
     let mut found = None;
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
@@ -110,6 +125,7 @@ fn unified_path(text: &str) -> io::Result<&str> {
     Ok(relative)
 }
 
+#[cfg(target_os = "linux")]
 fn headroom(dir: &Path, is_root: bool) -> io::Result<Option<u64>> {
     let (max, high) = match (
         read_opt(&dir.join("memory.max"))?,
@@ -132,6 +148,7 @@ fn headroom(dir: &Path, is_root: bool) -> io::Result<Option<u64>> {
     Ok(Some(cap.saturating_sub(current)))
 }
 
+#[cfg(target_os = "linux")]
 fn limit(text: &str) -> io::Result<Option<u64>> {
     if text.trim() == "max" {
         Ok(None)
@@ -140,6 +157,7 @@ fn limit(text: &str) -> io::Result<Option<u64>> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn read_opt(path: &Path) -> io::Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
@@ -148,6 +166,7 @@ fn read_opt(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn number(text: &str) -> io::Result<u64> {
     let text = text.trim();
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
@@ -156,11 +175,12 @@ fn number(text: &str) -> io::Result<u64> {
     text.parse().map_err(|_| invalid("number out of range"))
 }
 
+#[cfg(target_os = "linux")]
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::{fs, io, path::Path};
 

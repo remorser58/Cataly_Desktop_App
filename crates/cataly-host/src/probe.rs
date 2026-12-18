@@ -5,7 +5,7 @@ pub(super) mod darwin;
 pub(super) mod hub;
 #[cfg(target_os = "linux")]
 pub(super) mod local;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 mod memory;
 #[cfg(target_os = "linux")]
 pub(super) mod receipt;
@@ -13,7 +13,7 @@ pub(super) mod receipt;
 mod review;
 #[cfg(target_os = "linux")]
 mod sandbox;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 pub(super) mod sessions;
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
 mod supervise;

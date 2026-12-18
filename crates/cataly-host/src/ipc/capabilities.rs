@@ -18,8 +18,8 @@
 //! `cataly-host connect <argument> <args…> [<optional>…]` with absolute paths
 //! and an anonymous stream socket on stdin; its opening names `wire`.
 //! `hints` roles take a hint socket on stdout; `standby` roles accept an
-//! optional standby socket on stderr. On macOS Engine is check-only: it exists
-//! only with `macos-probe` and never takes a cancellation receipt.
+//! optional standby socket on stderr. On macOS `macos-probe` adds Engine,
+//! Sessions and Workspace for status diagnostics without cancellation receipts.
 use cataly_protocol::{
     HostRole, MAX_REPLY, MAX_REQUEST, MAX_REVIEW_FILES, MAX_TEXT, TURN_LIMIT, VERSION,
 };
@@ -64,14 +64,12 @@ fn role(wire: HostRole) -> Role {
     const RECORDS: &[&str] = &["records"];
     const RECEIPT: &[&str] = &["receipt"];
     const LOCAL: &[&str] = &["guard", "engine", "port", "model", "records"];
-    let (args, optional, hints, standby) = match wire {
-        HostRole::Files => (NONE, NONE, false, false),
-        HostRole::Recovery => (RECORDS, NONE, false, false),
-        // Only Linux records and replays a cancellation receipt.
-        HostRole::Engine if cfg!(target_os = "linux") => (ENGINE, RECEIPT, false, false),
-        HostRole::Engine => (ENGINE, NONE, false, false),
-        HostRole::Sessions | HostRole::Workspace => (ENGINE, NONE, true, false),
-        HostRole::Local | HostRole::LocalHistory => (LOCAL, NONE, true, true),
+    let (args, optional, standby) = match wire {
+        HostRole::Files => (NONE, NONE, false),
+        HostRole::Recovery => (RECORDS, NONE, false),
+        HostRole::Engine if cfg!(target_os = "linux") => (ENGINE, RECEIPT, false),
+        HostRole::Engine | HostRole::Sessions | HostRole::Workspace => (ENGINE, NONE, false),
+        HostRole::Local | HostRole::LocalHistory => (LOCAL, NONE, cfg!(target_os = "linux")),
     };
     Role {
         argument: wire.argument(),
@@ -79,7 +77,7 @@ fn role(wire: HostRole) -> Role {
         supported: wire.supported_here(),
         args,
         optional,
-        hints,
+        hints: wire.uses_hints(),
         standby,
     }
 }

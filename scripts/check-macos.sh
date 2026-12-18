@@ -106,6 +106,7 @@ if "$probe"; then
     run_tests -p cataly-host --features macos-probe --bin cataly-host \
         --test host_launch --test desktop --test native_wire --test macos_probe --test capabilities
     require_passed engine_v2_native_client \
+        workspace_v2_native_client_without_hints \
         discovery_reports_this_builds_roles_and_limits_without_claiming_readiness \
         the_launcher_refuses_every_role_and_receipt_discovery_omits \
         probe::darwin::tests::profile_refuses_network_fork_and_outside_files_in_a_real_child \
@@ -114,7 +115,10 @@ if "$probe"; then
         tests::macos_engine_rejects_relative_and_untrusted_paths \
         tests::macos_engine_denies_actions_without_writes \
         tests::macos_engine_rejects_receipt_before_resolving_host \
-        tests::macos_engine_check_and_cli_use_confined_peer
+        tests::macos_engine_check_and_cli_use_confined_peer \
+        tests::macos_sessions_and_workspace_use_confined_peers \
+        tests::macos_session_roles_reject_missing_engine_and_excess_capacity \
+        probe::memory::darwin::tests::native_memory_sample_is_available
     if [ -n "$engine" ]; then
         export CATALY_OMP="$engine"
         cargo_native test -p cataly-host --features macos-probe --test macos_probe -- \

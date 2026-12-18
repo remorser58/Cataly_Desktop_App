@@ -1,4 +1,4 @@
-//! Opt-in macOS Engine Check diagnostic, not App Sandbox enforcement.
+//! Opt-in macOS get_state diagnostics, not App Sandbox enforcement.
 //! `/usr/bin/sandbox-exec` applies a fixed Seatbelt profile and executes this
 //! host as `diagnostic-exec`. That process proves network, fork and
 //! out-of-scope file access are refused in itself, reports `CONFINED`, then
@@ -30,8 +30,7 @@ pub(super) fn command(
     session: &str,
 ) -> Result<tokio::process::Command, super::Failure> {
     use super::Failure;
-    let engine = normal(engine);
-    check_engine(&engine).map_err(|error| {
+    check_engine(engine).map_err(|error| {
         if error.kind() == ErrorKind::NotFound {
             Failure::Missing
         } else {
@@ -43,8 +42,8 @@ pub(super) fn command(
     }
     cataly_protocol::trusted_executable(Path::new(SANDBOX_EXEC)).map_err(|_| Failure::Isolation)?;
     let host = host().map_err(|_| Failure::Isolation)?;
-    let mut command = confined(&host, &engine, home);
-    command.arg(LAUNCHER).arg(&engine).arg(session);
+    let mut command = confined(&host, engine, home);
+    command.arg(LAUNCHER).arg(engine).arg(session);
     Ok(command)
 }
 
@@ -76,7 +75,7 @@ pub(crate) fn exec(engine: &Path, session: &str) -> io::Result<()> {
 
 // Seatbelt literal rules use the kernel's spelling even on case-folding
 // volumes. Reject aliases before reporting confinement to the parent.
-fn check_engine(path: &Path) -> io::Result<()> {
+pub(super) fn check_engine(path: &Path) -> io::Result<()> {
     use rustix::fs::{Mode, OFlags, getpath, open};
     cataly_protocol::trusted_executable(path)?;
     let fd = open(

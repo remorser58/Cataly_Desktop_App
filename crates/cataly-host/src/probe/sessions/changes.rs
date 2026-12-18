@@ -12,6 +12,12 @@ use rustix::net::{SendFlags, send};
 const LIVE: u8 = 1;
 /// When LIVE, one hint is owed and consumed by exactly one `changed`.
 const ARMED: u8 = 2;
+// A vanished peer must never raise SIGPIPE. Darwin has no MSG_NOSIGNAL;
+// `Changes::new` sets SO_NOSIGPIPE on the socket instead.
+#[cfg(target_os = "linux")]
+const FLAGS: SendFlags = SendFlags::DONTWAIT.union(SendFlags::NOSIGNAL);
+#[cfg(target_os = "macos")]
+const FLAGS: SendFlags = SendFlags::DONTWAIT;
 
 #[derive(Default)]
 pub(in crate::probe) struct Changes {
@@ -21,6 +27,10 @@ pub(in crate::probe) struct Changes {
 
 impl Changes {
     pub(in crate::probe) fn new(socket: Option<UnixStream>) -> Self {
+        // Without SO_NOSIGPIPE a send could signal; offer no hints at all.
+        #[cfg(target_os = "macos")]
+        let socket =
+            socket.filter(|fd| rustix::net::sockopt::set_socket_nosigpipe(fd, true).is_ok());
         let state = AtomicU8::new(if socket.is_some() { LIVE } else { 0 });
         Self { socket, state }
     }
@@ -46,11 +56,7 @@ impl Changes {
             return;
         }
         let sent = loop {
-            match send(
-                socket,
-                &[SESSION_CHANGE],
-                SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
-            ) {
+            match send(socket, &[SESSION_CHANGE], FLAGS) {
                 Err(e) if e == Errno::INTR => {}
                 other => break other,
             }
@@ -112,9 +118,8 @@ mod tests {
     #[test]
     fn full_socket_disables_hints_without_waiting() {
         let (sender, _reader) = UnixStream::pair().unwrap();
-        let flags = SendFlags::DONTWAIT | SendFlags::NOSIGNAL;
         loop {
-            match send(&sender, &[SESSION_CHANGE], flags) {
+            match send(&sender, &[SESSION_CHANGE], FLAGS) {
                 Ok(1) => continue,
                 Err(Errno::AGAIN) => break,
                 other => panic!("unexpected send: {other:?}"),

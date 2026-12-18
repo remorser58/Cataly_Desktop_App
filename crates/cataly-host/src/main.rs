@@ -378,10 +378,18 @@ fn main() -> ExitCode {
             {
                 Role::Engine(path, receipt)
             }
-            #[cfg(target_os = "linux")]
-            ("sessions", Some(path), true) if path.is_absolute() => Role::Sessions(path),
-            #[cfg(target_os = "linux")]
-            ("workspace", Some(path), true) if path.is_absolute() => Role::Workspace(path),
+            #[cfg(any(target_os = "linux", feature = "macos-probe"))]
+            ("sessions", Some(path), true)
+                if path.is_absolute() && (connect || cfg!(target_os = "linux")) =>
+            {
+                Role::Sessions(path)
+            }
+            #[cfg(any(target_os = "linux", feature = "macos-probe"))]
+            ("workspace", Some(path), true)
+                if path.is_absolute() && (connect || cfg!(target_os = "linux")) =>
+            {
+                Role::Workspace(path)
+            }
             _ => return ExitCode::from(2),
         };
         return if ipc::serve(service, connect).is_ok() {

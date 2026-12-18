@@ -32,9 +32,9 @@ fn discovery_reports_only_the_launched_role_and_never_grants_an_operation() {
     for role in [
         HostRole::Files,
         HostRole::Recovery,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", feature = "macos-probe"))]
         HostRole::Workspace,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", feature = "macos-probe"))]
         HostRole::Sessions,
         #[cfg(any(target_os = "linux", feature = "macos-probe"))]
         HostRole::Engine,

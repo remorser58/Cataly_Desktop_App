@@ -5,7 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
-macos-probe = ["cataly-protocol/macos-probe", "dep:tokio"]
+macos-probe = ["cataly-protocol/macos-probe", "dep:tokio", "dep:sysctl"]
 
 [dependencies]
 cataly-core = { path = "../cataly-core" }
@@ -21,7 +21,8 @@ rustix = { version = "1", features = ["event", "process", "fs", "net", "stdio"] 
 tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tokio = { version = "1", optional = true, features = ["rt", "io-util", "process", "time"] }
+sysctl = { version = "0.7.1", optional = true }
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "io-util", "macros", "process", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 httparse = "1.10.1"

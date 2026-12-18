@@ -917,6 +917,13 @@ impl RecoveryRecord {
 }
 
 pub const MAX_JOBS: usize = 32;
+/// Admission preference for this platform. Keep the common v2 decode
+/// ceiling independent of the macOS diagnostic calibration.
+pub const SESSION_CAPACITY: usize = if cfg!(target_os = "macos") {
+    TURN_LIMIT
+} else {
+    MAX_JOBS
+};
 pub const MAX_RELAY_BODY: usize = 1 << 20;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

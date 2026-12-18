@@ -1,8 +1,14 @@
 //! A single private connection owns the registry. Each task owns its OMP
 //! pipes and waits only on its own child; never call wait(-1) in this role.
+//! On macOS (`macos-probe`) every worker, in either role, is the Seatbelt
+//! diagnostic chain and must report confinement before any RPC frame.
 
 pub(super) mod changes;
-use super::{Failure, PROBE_BUDGET, prepare_diagnostic, private_home, session_id, supervise};
+#[cfg(target_os = "macos")]
+use super::darwin::CONFINED;
+#[cfg(target_os = "linux")]
+use super::prepare_diagnostic;
+use super::{Failure, PROBE_BUDGET, private_home, session_id, supervise};
 use crate::rpc::{self, Expected, Signal};
 use cataly_core::session::{Phase, Session};
 use cataly_protocol::{Fault, Reply, Request, SessionInfo, SessionPhase};
@@ -93,15 +99,16 @@ impl From<Failure> for End {
         let cleanup_failed = matches!(failure, Failure::Cleanup);
         let cause = match failure {
             Failure::Missing => Fault::Missing,
-            Failure::Spawn | Failure::Io | Failure::Terminal | Failure::Cancellation => {
-                Fault::Unavailable
-            }
+            Failure::Spawn | Failure::Io => Fault::Unavailable,
+            #[cfg(target_os = "linux")]
+            Failure::Terminal | Failure::Cancellation => Fault::Unavailable,
             Failure::Profile | Failure::Isolation => Fault::Isolation,
             Failure::Deadline => Fault::Deadline,
             Failure::Protocol | Failure::Truncated | Failure::Oversize => Fault::Protocol,
             Failure::Storage => Fault::Storage,
             Failure::Exit => Fault::Exited,
             Failure::Cleanup => Fault::Cleanup,
+            #[cfg(target_os = "linux")]
             Failure::Denied | Failure::ProviderHold(_) => Fault::Denied,
         };
         Self {
@@ -168,7 +175,13 @@ pub(crate) fn serve(
     let changes = Arc::new(Changes::new(hints));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
-        .max_blocking_threads(CAPACITY)
+        // Darwin may set CLOEXEC after pipe creation. Serialize the short
+        // setup/spawn section, never the independent async RPC exchanges.
+        .max_blocking_threads(if cfg!(target_os = "macos") {
+            1
+        } else {
+            CAPACITY
+        })
         .enable_io()
         .enable_time()
         .build()?;
@@ -247,6 +260,7 @@ pub(crate) fn serve(
     result
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn admit_one() -> Result<(), Fault> {
     admit(&[], super::memory::available)
 }
@@ -350,7 +364,15 @@ fn dispatch(
             return Ok(Reply::Acknowledged { id: seen.id });
         }
         Request::OpenSession => {
+            // Both Darwin roles launch the Seatbelt chain, which only accepts
+            // the kernel's canonical spelling. Reject before taking a slot.
+            #[cfg(target_os = "macos")]
+            super::darwin::check_engine(engine).map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => Fault::Missing,
+                _ => Fault::Isolation,
+            })?;
             admit(slots, super::memory::available)?;
+            #[cfg(target_os = "linux")]
             if workspace {
                 let metadata = engine.metadata().map_err(|error| match error.kind() {
                     io::ErrorKind::NotFound => Fault::Missing,
@@ -409,11 +431,13 @@ fn dispatch(
     Ok(Reply::Session(info))
 }
 
+#[cfg(target_os = "linux")]
 const CONFINED: &[u8] = b"confined\n";
 
 // The manager must still be able to start other sessions. Install the
 // irreversible process filter in a fresh child and replace it in-place with
 // OMP, preserving the manager's child PID and both RPC pipes.
+#[cfg(target_os = "linux")]
 pub(crate) fn exec(engine: &Path, session: &str, workspace: bool) {
     use std::io::Write;
     use std::os::unix::process::CommandExt;
@@ -481,17 +505,30 @@ async fn run(
             })?;
         }
         let home = private_home()?;
-        let mut command = tokio::process::Command::new("/proc/self/exe");
-        command
-            .env_clear()
-            .current_dir(home.path())
-            .arg(if workspace {
-                "workspace-exec"
-            } else {
-                "session-exec"
-            })
-            .arg(engine)
-            .arg(&setup.id);
+        #[cfg(target_os = "linux")]
+        let command = {
+            let mut command = tokio::process::Command::new("/proc/self/exe");
+            command
+                .env_clear()
+                .current_dir(home.path())
+                .arg(if workspace {
+                    "workspace-exec"
+                } else {
+                    "session-exec"
+                })
+                .arg(engine)
+                .arg(&setup.id);
+            command
+        };
+        // The only Darwin launcher: Seatbelt, then the in-process controls.
+        #[cfg(target_os = "macos")]
+        let command = match super::darwin::command(&engine, home.path(), &setup.id) {
+            Ok(command) => command,
+            Err(cause) => {
+                home.close().map_err(|_| Failure::Cleanup)?;
+                return Err(End::from(cause));
+            }
+        };
         // A close may have arrived during filesystem setup. Commit the
         // launch only here, never hold the control lock over spawn.
         if !setup.lock().start() {
@@ -543,7 +580,7 @@ async fn drive(
 ) -> Result<(), Failure> {
     let mut input = child.stdin.take();
     let mut reader = BufReader::new(child.stdout.take().ok_or(Failure::Spawn)?);
-    if workspace {
+    if workspace || cfg!(target_os = "macos") {
         timeout_at(startup, supervise::expect_marker(&mut reader, CONFINED))
             .await
             .map_err(|_| Failure::Deadline)??;

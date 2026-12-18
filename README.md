@@ -52,12 +52,12 @@ Apple Silicon과 Intel 모두 **Mac에서 직접** 최신 안정 Rust와 Xcode C
 | `HostLaunch::Files` | 창별 폴더 탐색·UTF-8 페이지, 기준선·변경 비교·검토 자료 준비와 재검증, 보관한 검토와 대화의 분기·발췌·검색·원문 복사, 저장된 허브 상태 |
 | `HostLaunch::Recovery` | 영수증 목록과 상세 증거 조회. 원문·권한·작업은 복구하지 않음 |
 
-- `HostRole::supported_here()`로 현재 빌드가 지원하는 역할을 구분하세요. Mac 기본 빌드는 `Files`·`Recovery`만 지원합니다. `Sessions`·`Workspace`·`Local`·`LocalHistory`는 지원하지 않습니다. 검토 자료를 확인해도 파일이나 대화가 전송되지 않습니다.
+- `HostRole::supported_here()`로 현재 빌드가 지원하는 역할을 구분하세요. Mac 기본 빌드는 `Files`·`Recovery`만 지원합니다. `Local`·`LocalHistory`는 지원하지 않습니다. 검토 자료를 확인해도 파일이나 대화가 전송되지 않습니다.
 - 사용자가 선택한 실제 로컬 경로를 넘기세요. `/tmp`와 `/var`는 Mac에서 링크이므로 임시 폴더를 만들었다면 폴더의 `canonicalize()` 결과를 사용합니다. 프로젝트 안의 링크를 먼저 풀어서 우회하지 마세요. 파일명은 목록에서 받은 그대로 사용하고, 화면의 글자 수를 원문 바이트 위치로 사용하지 마세요.
 - 호스트는 프로젝트가 아닌 신뢰하는 설치 위치에서 실행하세요. 호스트 경로와 상위 폴더에 다른 쓰기 주체가 없고 실행 중 교체되지 않아야 합니다. Mac의 경로·소유자·권한 검사는 코드 서명, ACL 검증 또는 실행 파일 고정을 대신하지 않습니다. 개발용 연결이며 서명된 App Sandbox 배포본 검증은 별도입니다.
 - 공용 작업 폴더처럼 상위 경로에 그룹 쓰기 권한이 있으면 시작이 거절됩니다. Mac에서는 개인 홈 아래에서 `umask 022`로 빌드하세요. 별도의 빌드 위치가 필요하면 `export CARGO_TARGET_DIR="$(mktemp -d "$HOME/cataly-build.XXXXXXXX")"`로 새 폴더를 지정하고 예제의 호스트 경로도 `"$CARGO_TARGET_DIR/debug/cataly-host"`로 바꾸세요.
 
-#### Mac에서 OMP 연결만 진단하기 (선택)
+#### Mac에서 OMP 연결과 다중 세션 진단하기 (선택)
 
 개발용 `macos-probe` 기능을 켜면 `HostLaunch::Engine { engine, receipt: None }`으로 `Request::Check`를 한 번 보낼 수 있습니다. Rust 클라이언트도 `cataly-protocol`의 같은 기능을 켜세요. 직접 연결한다면 `connect engine /절대/omp`로 실행합니다. [허용되지 않는 요청의 예](crates/cataly-host/tests/fixtures/engine-v2.jsonl)처럼 취소 실험·승인은 거절합니다.
 
@@ -70,7 +70,15 @@ cargo run --frozen -p cataly-host --features macos-probe -- probe /absolute/omp
 
 첫 명령은 로컬 테스트 프로그램으로 격리를 확인합니다. 실제 진단에는 링크가 아닌 신뢰하는 독립 실행 파일을 지정하세요. 빈 임시 작업 폴더에서 `get_state` 응답과 종료를 확인하며 프로젝트·계정·모델 요청을 사용하지 않습니다. `Checked`는 로그인·추론·도구 실행 가능 여부를 보증하지 않습니다.
 
-이 실험은 macOS에서 폐기 예정인 `/usr/bin/sandbox-exec`에 의존합니다. **실제 Mac에서 OMP 기동과 격리 동작은 아직 검증되지 않았습니다.** 제한을 적용하지 못하면 격리 없이 다시 실행하지 않습니다. 서명한 배포 앱의 App Sandbox 검증을 대체하지 않습니다.
+`macos-probe`는 `connect sessions /절대/omp`와 `connect workspace /절대/omp`도 추가합니다. **실제 Mac에서 OMP 기동과 격리 동작은 아직 검증되지 않았습니다.** 각 세션은 별도 임시 홈과 격리된 프로세스를 사용합니다. `Workspace`에서는 호스트가 파일을 읽고 비교할 수 있지만 엔진에 프로젝트 경로나 본문을 전달하지 않습니다. [보조 소켓 없는 연결 예제](crates/cataly-host/tests/fixtures/workspace-v2.jsonl)를 참고하세요.
+
+1. `OpenSession`이 반환한 ID를 저장합니다. `Opening`은 접수이며, `Sessions`에서 같은 ID가 `Ready`로 바뀌어야 기동이 확인됩니다. Mac에서는 `hints: false`이므로 `WatchSessions`가 아닌 `Sessions`를 사용합니다.
+2. `RefreshSession`은 상태만 갱신합니다. `Checking` 이후 같은 ID의 `revision`이 증가했는지 확인합니다. 응답을 기다리는 동안에만 간격을 두고 조회하세요.
+3. `CloseSession` 뒤 `Closed` 또는 `Lost`를 확인하고, 정리가 확인된 경우에만 해당 행 전체를 `AcknowledgeSession`으로 보냅니다. 연결을 닫으면 남은 세션도 종료합니다.
+
+Mac 진단의 상한은 호스트당 4개입니다. `Memory`는 커널의 여유 페이지와 파일 기반 페이지로 추정한 시작 여력을 표시합니다. 메모리 압박 시 여력을 0으로 보고, 값을 확인할 수 없으면 새 기동을 거절합니다. 기존 세션을 재시작하지 않습니다.
+
+이 실험은 macOS에서 폐기 예정인 `/usr/bin/sandbox-exec`에 의존합니다. 제한을 적용하지 못하면 격리 없이 다시 실행하지 않습니다. 서명한 배포 앱의 App Sandbox 검증을 대체하지 않습니다.
 
 ### 새 화면에서 호스트 연결하기
 
@@ -100,7 +108,7 @@ fn open(host: &Path, project: String) -> io::Result<Reply> {
 - `negotiate()` 또는 첫 `call()`에서 호스트 역할, 알림·예비 연결 유무, 크기와 동시 작업 한도를 확인합니다. 연결과 호출은 화면 스레드 밖에서 순서대로 처리하세요. 역할과 한도는 지원 범위이지 사용자 승인이 아닙니다.
 - `Connection::call`은 JSON으로 인코딩한 요청이 32 KiB를 넘으면 요청을 전송하지 않고 `Reply::Error(Fault::TooLarge)`를 반환합니다. 연결과 다른 창의 기준선은 유지됩니다. 같은 오류는 호스트에서도 올 수 있으므로 오류 이름만으로 전송 여부를 추측하지 마세요. ID를 직접 관리하는 저수준 `cataly_protocol::call`은 전송 전 크기 초과를 `InvalidInput`으로 구분하며 이때 ID는 소비되지 않습니다.
 - `files`는 파일 검토, `engine`은 단발 진단, `sessions`는 세션 관리, `workspace`는 파일 검토와 세션 관리를 담당합니다. `local`과 `local-history`만 로컬 모델 요청 및 별도 승인 후 적용을 지원합니다. 후자만 원문 보관을 허용합니다.
-- `HostLaunch`가 익명 소켓을 연결합니다. 공개 포트나 별도 데몬은 없습니다. `Sessions`·`Workspace`·`Local`은 `hints`에서 `read_session_change`를 한 번 읽은 뒤 `WatchSessions` 또는 `WatchTurns`로 최신 상태를 다시 받습니다. 첫 조회부터 `Watch…`로 구독하세요. 알림 자체는 완료 증거가 아닙니다.
+- `HostLaunch`가 익명 소켓을 연결합니다. 공개 포트나 별도 데몬은 없습니다. `hints: true`라면 `WatchSessions` 또는 `WatchTurns`로 처음부터 구독하세요. 보조 소켓에서 `read_session_change`를 한 번 읽은 뒤 해당 구독 요청으로 최신 상태를 다시 받습니다. 알림 자체는 완료 증거가 아닙니다.
 - `Local`에서 `standby: true`로 받은 예비 소켓은 정상 연결 후 제어선을 잃었을 때만 한 번 `Connection::resume`에 넘기세요. 기존 작업 조회·중지만 가능합니다. 최초 연결 실패나 중단된 명령을 재시도하는 수단이 아닙니다.
 - 기존 v2 클라이언트의 직접 실행 방식은 유지됩니다. 새 클라이언트는 호환되지 않는 호스트에 요청을 다시 보내지 않습니다. `Reply::Error`는 처리 결과이고, 통신 오류가 나면 그 연결은 끝납니다. 결과가 불명확한 작업은 영수증부터 확인하세요.
 

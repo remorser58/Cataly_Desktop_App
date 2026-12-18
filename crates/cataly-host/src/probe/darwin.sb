@@ -1,5 +1,5 @@
 (version 1)
-; Opt-in macOS Engine Check diagnostic only; not App Sandbox enforcement.
+; Opt-in status diagnostics only; not App Sandbox enforcement.
 ; Paths arrive as -D parameters and are never interpolated into this text.
 ; Seatbelt matches resolved paths: callers pass canonical, link-free paths.
 ; A later matching rule takes precedence, so the explicit denials come last.

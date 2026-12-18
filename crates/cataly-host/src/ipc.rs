@@ -14,9 +14,9 @@ pub(super) enum Role<'a> {
     Files,
     #[cfg(any(target_os = "linux", feature = "macos-probe"))]
     Engine(&'a Path, Option<&'a Path>),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "macos-probe"))]
     Sessions(&'a Path),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "macos-probe"))]
     Workspace(&'a Path),
     #[cfg(target_os = "linux")]
     Local(probe::local::Target, &'a Path),
@@ -44,6 +44,15 @@ pub(super) fn serve(role: Role<'_>, connect: bool) -> io::Result<()> {
         }
         Ok::<_, io::Error>(())
     };
+    #[cfg(target_os = "linux")]
+    let hint_channel = || -> io::Result<_> {
+        let control = rustix::fs::fstat(&channel)?;
+        let hints = private_stream(io::stdout()).ok().filter(|fd| {
+            rustix::fs::fstat(fd)
+                .is_ok_and(|s| (s.st_dev, s.st_ino) != (control.st_dev, control.st_ino))
+        });
+        Ok((control, hints))
+    };
     match role {
         Role::Recovery(dir) => {
             open(HostRole::Recovery, false, false)?;
@@ -65,56 +74,52 @@ pub(super) fn serve(role: Role<'_>, connect: bool) -> io::Result<()> {
             let mut channel = channel;
             probe::desktop(engine, &mut channel, receipt)
         }
+        #[cfg(any(target_os = "linux", feature = "macos-probe"))]
+        Role::Sessions(engine) | Role::Workspace(engine) => {
+            let workspace = matches!(role, Role::Workspace(_));
+            let kind = if workspace {
+                HostRole::Workspace
+            } else {
+                HostRole::Sessions
+            };
+            // Linux distinguishes duplicated sockets by inode. Do not assume
+            // that property on Darwin or mix hint bytes into the control FD.
+            #[cfg(target_os = "linux")]
+            let hints = hint_channel()?.1;
+            #[cfg(target_os = "macos")]
+            let hints = None;
+            open(kind, hints.is_some(), false)?;
+            probe::sessions::serve(engine, &channel, hints, workspace)
+        }
         #[cfg(target_os = "linux")]
-        Role::Sessions(_) | Role::Workspace(_) | Role::Local(..) => {
-            // stdout is optional. A duplicate of stdin would mix raw hints
-            // into the framed request/reply stream.
-            let control = rustix::fs::fstat(&channel)?;
-            let hints = private_stream(io::stdout()).ok().filter(|fd| {
-                rustix::fs::fstat(fd)
-                    .is_ok_and(|s| (s.st_dev, s.st_ino) != (control.st_dev, control.st_ino))
-            });
-            match role {
-                Role::Local(target, records) => {
-                    let hints = hints.ok_or(ErrorKind::PermissionDenied)?;
-                    let spare = private_stream(io::stderr()).ok();
-                    if let Some(fd) = &spare {
-                        let auxiliary = rustix::fs::fstat(fd)?;
-                        let output = rustix::fs::fstat(&hints)?;
-                        let peer = rustix::net::sockopt::socket_peercred(&channel)?;
-                        if [control, output]
-                            .iter()
-                            .any(|s| (s.st_dev, s.st_ino) == (auxiliary.st_dev, auxiliary.st_ino))
-                            || rustix::net::sockopt::socket_peercred(fd)? != peer
-                            || rustix::net::sockopt::socket_peercred(&hints)? != peer
-                        {
-                            return Err(ErrorKind::PermissionDenied.into());
-                        }
-                        // Logging and panics must never share the backup channel.
-                        rustix::stdio::dup2_stderr(
-                            std::fs::File::options().write(true).open("/dev/null")?,
-                        )?;
-                    }
-                    let kind = if target.archive.is_some() {
-                        HostRole::LocalHistory
-                    } else {
-                        HostRole::Local
-                    };
-                    open(kind, true, spare.is_some())?;
-                    probe::local::serve(target, records, &channel, hints, spare)
+        Role::Local(target, records) => {
+            let (control, hints) = hint_channel()?;
+            let hints = hints.ok_or(ErrorKind::PermissionDenied)?;
+            let spare = private_stream(io::stderr()).ok();
+            if let Some(fd) = &spare {
+                let auxiliary = rustix::fs::fstat(fd)?;
+                let output = rustix::fs::fstat(&hints)?;
+                let peer = rustix::net::sockopt::socket_peercred(&channel)?;
+                if [control, output]
+                    .iter()
+                    .any(|s| (s.st_dev, s.st_ino) == (auxiliary.st_dev, auxiliary.st_ino))
+                    || rustix::net::sockopt::socket_peercred(fd)? != peer
+                    || rustix::net::sockopt::socket_peercred(&hints)? != peer
+                {
+                    return Err(ErrorKind::PermissionDenied.into());
                 }
-                Role::Sessions(engine) | Role::Workspace(engine) => {
-                    let workspace = matches!(role, Role::Workspace(_));
-                    let kind = if workspace {
-                        HostRole::Workspace
-                    } else {
-                        HostRole::Sessions
-                    };
-                    open(kind, hints.is_some(), false)?;
-                    probe::sessions::serve(engine, &channel, hints, workspace)
-                }
-                _ => unreachable!(),
+                // Logging and panics must never share the backup channel.
+                rustix::stdio::dup2_stderr(
+                    std::fs::File::options().write(true).open("/dev/null")?,
+                )?;
             }
+            let kind = if target.archive.is_some() {
+                HostRole::LocalHistory
+            } else {
+                HostRole::Local
+            };
+            open(kind, true, spare.is_some())?;
+            probe::local::serve(target, records, &channel, hints, spare)
         }
         Role::Files => {
             open(HostRole::Files, false, false)?;
@@ -133,12 +138,12 @@ pub(super) fn serve(role: Role<'_>, connect: bool) -> io::Result<()> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 pub(crate) fn capacity(jobs: u32, occupied: bool) -> Result<usize, Fault> {
     if occupied {
         return Err(Fault::Busy);
     }
-    if !(1..=wire::MAX_JOBS as u32).contains(&jobs) {
+    if !(1..=wire::SESSION_CAPACITY as u32).contains(&jobs) {
         return Err(Fault::Capacity);
     }
     Ok(jobs as usize)

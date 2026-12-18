@@ -45,17 +45,34 @@ fn role(
 #[test]
 fn discovery_reports_this_builds_roles_and_limits_without_claiming_readiness() {
     let linux = cfg!(target_os = "linux");
-    // macOS ships Engine only as the opt-in, check-only probe.
-    let engine = linux || cfg!(feature = "macos-probe");
+    let diagnostics = linux || cfg!(feature = "macos-probe");
     let local = ["guard", "engine", "port", "model", "records"];
     let mut roles = [
         role("files", "Files", true, &[], (false, false)),
         role("recovery", "Recovery", true, &["records"], (false, false)),
-        role("engine", "Engine", engine, &["engine"], (false, false)),
-        role("sessions", "Sessions", linux, &["engine"], (true, false)),
-        role("workspace", "Workspace", linux, &["engine"], (true, false)),
-        role("local", "Local", linux, &local, (true, true)),
-        role("local-history", "LocalHistory", linux, &local, (true, true)),
+        role("engine", "Engine", diagnostics, &["engine"], (false, false)),
+        role(
+            "sessions",
+            "Sessions",
+            diagnostics,
+            &["engine"],
+            (linux, false),
+        ),
+        role(
+            "workspace",
+            "Workspace",
+            diagnostics,
+            &["engine"],
+            (linux, false),
+        ),
+        role("local", "Local", linux, &local, (linux, linux)),
+        role(
+            "local-history",
+            "LocalHistory",
+            linux,
+            &local,
+            (linux, linux),
+        ),
     ];
     if linux {
         roles[2]["optional"] = json!(["receipt"]);
