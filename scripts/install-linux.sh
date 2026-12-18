@@ -12,6 +12,9 @@ while [ "$dest" != "${dest%/}" ]; do dest=${dest%/}; done
     die 'Destination must be an unused path.'
 [ -d "${dest%/*}/" ] || die 'Destination parent must exist.'
 
+# Resolve relative destinations before switching to the workspace for Cargo.
+unset CDPATH
+cd -P "$(dirname -- "$0")/.."
 target=$PWD/target
 for name in cataly-host cataly-desktop; do
     cargo build --locked --release --target-dir "$target" -p "$name" --bin "$name"

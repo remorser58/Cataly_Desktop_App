@@ -2,23 +2,36 @@
 
 OMP에 코딩 작업을 맡기고 변경 사항을 검토하는 네이티브 데스크톱 앱을 만들고 있습니다.
 
+[Mac 프론트 개발](#mac에서-프론트-개발-시작하기) · [호스트 연결](#새-화면에서-호스트-연결하기) · [네이티브 IPC](#rust를-직접-호출하지-않는-네이티브-클라이언트) · [Linux 설치](#linux-로컬-설치)
+
 ## 우리가 지키는 세 가지 원칙
 
 1. **OMP 위에 얇게.** OMP가 이미 하는 일은 다시 만들지 않습니다. Cataly는 작업을 지시하고 결과를 검토하는 화면에 집중합니다.
 2. **가볍고 빠르게.** 여러 작업을 동시에 진행해도 입력과 스크롤이 부드럽도록 불필요한 연산과 메모리 사용부터 줄입니다.
 3. **결정은 사용자에게.** 승인 전에 무엇이 바뀌는지 보여 주고, 연결이 끊겨 결과를 모르는 작업은 임의로 다시 실행하지 않습니다.
 
+## 저장소 구조
+
+| 경로 | 역할 |
+| --- | --- |
+| [crates/cataly-protocol](crates/cataly-protocol) | 화면과 호스트가 공유하는 요청·응답 타입과 연결 API |
+| [crates/cataly-host](crates/cataly-host) | 파일 검토, 대화 기록, 복구 및 Linux에서의 OMP 실행 |
+| [crates/cataly-core](crates/cataly-core) | 호스트가 사용하는 공통 처리 로직 |
+| [crates/cataly-desktop](crates/cataly-desktop) | Linux용 GTK 데스크톱 앱 |
+| [scripts](scripts) | 워크스페이스 의존성 검사, macOS 검증, Linux 설치 |
+
 ## 백엔드만으로 시작하기 (macOS · Linux)
 
-Rust와 Cargo만으로 실제 호스트에 연결할 수 있습니다. GTK·OMP·모델 서버·계정이 필요 없습니다. 아래 명령은 의존성을 한 번 받아 둔 환경에서 네트워크 없이 실행됩니다. 처음이라면 먼저 `cargo fetch --locked`를 실행하세요.
+저장소 루트에서 실행하세요. Rust와 Cargo만으로 실제 호스트에 연결할 수 있습니다. GTK·OMP·모델 서버·계정은 필요 없습니다. 처음에 `cargo fetch --locked`로 의존성을 받아 두면 아래 명령은 오프라인에서 실행됩니다.
 
 ```sh
 cargo build --frozen -p cataly-host
 cargo run --frozen -p cataly-host --example offline_review -- "$PWD/target/debug/cataly-host"
 cargo run --frozen -p cataly-host --example offline_recovery -- "$PWD/target/debug/cataly-host"
 cargo test --frozen -p cataly-core -p cataly-protocol -p cataly-host --tests
-python3 check-boundaries.py
 ```
+
+패키지 간 의존성 규칙은 `python3 scripts/check-boundaries.py`로 별도 검사합니다.
 
 `offline_review`는 임시 폴더에 한글과 CRLF가 포함된 파일을 만들고 기준선 → 비교 → diff → 검토 자료 확인까지 진행합니다. 링크를 통한 접근을 거절하고, 파일을 다시 바꾸면 `Changed`로 거절하는지 확인합니다. `offline_recovery`는 임시 영수증으로 미결 상태와 파일별 반영 결과를 읽습니다. 두 예제 모두 종료할 때 임시 폴더를 제거하며 개인 프로젝트를 수정하지 않습니다.
 
@@ -26,7 +39,13 @@ python3 check-boundaries.py
 
 Apple Silicon과 Intel 모두 **Mac에서 직접** 최신 안정 Rust와 Xcode Command Line Tools로 위 명령을 실행하세요. `cargo build --workspace`는 Linux용 GTK 앱까지 포함하므로 Mac 백엔드는 `-p cataly-host`로 빌드합니다. `cataly-protocol`은 Rust 라이브러리이며 Swift 패키지나 GUI 프레임워크는 아닙니다.
 
-처음에 `cargo fetch --locked`로 의존성을 받아 두었다면 저장소 루트에서 **`./check-macos.sh`** 한 번으로 현재 Mac의 백엔드를 검증할 수 있습니다. Rosetta를 끈 일반 사용자 터미널에서 실행하세요. 개인 홈의 임시 폴더에 빌드하고, Mac 전용 테스트와 IPC 표본이 실제로 통과했는지 확인한 뒤 두 예제를 실행합니다. 종료 시 임시 빌드도 지웁니다. 한 아키텍처의 통과가 다른 아키텍처의 실행을 보증하지는 않습니다.
+의존성을 받아 둔 뒤 Rosetta를 끈 일반 사용자 터미널에서 다음 명령으로 현재 Mac의 백엔드를 검증하세요.
+
+```sh
+./scripts/check-macos.sh
+```
+
+개인 홈의 임시 폴더에 빌드하고, Mac 전용 테스트와 IPC 표본이 실제로 통과했는지 확인한 뒤 두 예제를 실행합니다. 종료 시 임시 빌드도 지웁니다. 한 아키텍처의 통과가 다른 아키텍처의 실행을 보증하지는 않습니다.
 
 | 연결 | macOS에서 사용할 기능 |
 | --- | --- |
@@ -38,9 +57,9 @@ Apple Silicon과 Intel 모두 **Mac에서 직접** 최신 안정 Rust와 Xcode C
 - 호스트는 프로젝트가 아닌 신뢰하는 설치 위치에서 실행하세요. 호스트 경로와 상위 폴더에 다른 쓰기 주체가 없고 실행 중 교체되지 않아야 합니다. Mac의 경로·소유자·권한 검사는 코드 서명, ACL 검증 또는 실행 파일 고정을 대신하지 않습니다. 개발용 연결이며 서명된 App Sandbox 배포본 검증은 별도입니다.
 - 공용 작업 폴더처럼 상위 경로에 그룹 쓰기 권한이 있으면 시작이 거절됩니다. Mac에서는 개인 홈 아래에서 `umask 022`로 빌드하세요. 별도의 빌드 위치가 필요하면 `export CARGO_TARGET_DIR="$(mktemp -d "$HOME/cataly-build.XXXXXXXX")"`로 새 폴더를 지정하고 예제의 호스트 경로도 `"$CARGO_TARGET_DIR/debug/cataly-host"`로 바꾸세요.
 
-### 새 화면에서 호스트 연결하기 (macOS · Linux)
+### 새 화면에서 호스트 연결하기
 
-화면 쪽 Rust 패키지에는 `cataly-protocol`만 필요합니다. `crates/cataly-host/examples/offline_review.rs`가 GTK 없이 실행할 수 있는 예제입니다. 같은 빌드의 신뢰하는 `cataly-host` 절대 경로를 넘기세요. 프로젝트에서 지정한 실행 파일은 사용하지 마세요.
+macOS와 Linux 모두 화면 쪽 Rust 패키지에는 `cataly-protocol`만 필요합니다. [offline_review.rs](crates/cataly-host/examples/offline_review.rs)는 GTK 없이 실행할 수 있는 예제입니다. 같은 빌드의 신뢰하는 `cataly-host` 절대 경로를 넘기세요. 프로젝트에서 지정한 실행 파일은 사용하지 마세요.
 
 ```rust
 use cataly_protocol::{HostLaunch, Reply, Request};
@@ -119,7 +138,7 @@ cataly status stats --json   | "$host" inspect-hub stats
 
 ```sh
 records=$(mktemp -d)
-cargo run --frozen -p cataly-host --example local_chat -- \\
+cargo run --frozen -p cataly-host --example local_chat -- \
   "$PWD/target/debug/cataly-host" /absolute/sandlock /absolute/omp 11434 local-model "$records"
 ```
 
@@ -183,6 +202,18 @@ CATALY_OMP=/absolute/omp CATALY_SANDLOCK=/absolute/sandlock CATALY_LIVE_CYCLES=2
 
 - `Draft`는 수신 중인 내용, `Confirmed`는 확인한 응답, `Unconfirmed`는 결과 미확인입니다. `MissingTail`의 `from`은 보관하지 못한 첫 조각의 시작 위치(UTF-8 바이트)이며 그 뒤 원문은 알 수 없습니다.
 - `partial_copy`는 기본적으로 `false`로 보내세요. 미확정·부분 응답은 사용자가 남은 부분만 복사하기로 선택한 경우에만 `true`로 지정합니다. 선택 범위는 실행·파일 반영 권한이 아닙니다. 기존 `TextSource::Turn`의 전체 복사는 확정된 응답에만 허용됩니다.
+
+### 영수증으로 저장된 대화 전체 열기 (macOS · Linux)
+
+마지막 답변만 보려면 `read-review`를 사용하세요. **질문과 전송했던 검토 자료까지** 열려면 아래처럼 사용자가 고른 `.review`를 지정합니다. 경로와 파일 본문 등 민감한 내용이 포함될 수 있습니다.
+
+```sh
+target/debug/cataly-host review-transcript "$records/<세션 ID>.review"
+```
+
+`{"Viewport":{"at":0}}`처럼 한 줄에 한 요청을 입력하세요. 원본과 연결된 영수증, 각 질문의 지문과 이전 대화 구간을 확인한 뒤 그 사본에서만 읽습니다. 원문을 보관하지 않았거나 기록이 달라졌으면 열지 않습니다. 누락된 부분을 구분해서 보려면 `review-excerpts`를 명시적으로 선택하고 `{"Pieces":{"first":0}}`으로 시작하세요. 두 명령 모두 분기 ID를 받지 않으며 OMP를 시작하거나 기록에 쓰지 않습니다.
+
+프론트에서는 `Files` 연결에서 `OpenReviewTranscript { path }` 또는 `OpenReviewExcerpts { path }`를 사용합니다. 응답은 각각 기존 `Transcript`와 `Excerpts`입니다. 이어 쓴 대화의 `session`은 최초 OMP 대화 ID이며 선택한 영수증의 파일명과 다를 수 있습니다. 다시 열기에 실패해도 기존 문서는 그대로이므로 새 기록으로 표시하지 마세요. `Recovery` 연결에서는 본문을 열 수 없습니다.
 
 ### 보관한 대화의 분기 읽기
 
@@ -391,7 +422,11 @@ Landlock과 seccomp 알림을 사용하는 Sandlock 감독이 필요합니다. �
 
 ## Linux 로컬 설치
 
-저장소 루트에서 `./install-linux.sh "$HOME/cataly-desktop"`을 실행합니다. 새 경로에 같은 소스로 빌드한 `cataly-host`와 `cataly-desktop`만 설치합니다. 기존 경로는 덮어쓰지 않습니다. GTK 런타임과 선택한 OMP·Sandlock은 별도 설치가 필요합니다. 이전 설치로 돌아가려면 이전 폴더의 데스크톱을 실행하세요.
+```sh
+./scripts/install-linux.sh "$HOME/cataly-desktop"
+```
+
+지정한 새 폴더에 같은 소스로 빌드한 `cataly-host`와 `cataly-desktop`만 설치합니다. 기존 경로는 덮어쓰지 않습니다. 상대 경로는 명령을 실행한 폴더 기준입니다. GTK 런타임과 선택한 OMP·Sandlock은 별도 설치가 필요합니다. 이전 설치로 돌아가려면 이전 폴더의 데스크톱을 실행하세요.
 
 ## OMP 연결 진단 (Linux)
 

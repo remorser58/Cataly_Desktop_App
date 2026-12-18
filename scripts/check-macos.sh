@@ -25,7 +25,7 @@ case ${HOME:-} in
 esac
 unset CDPATH
 home_root=$(cd -P "$HOME" && pwd -P)
-cd -P "$(/usr/bin/dirname "$0")"
+cd -P "$(/usr/bin/dirname "$0")/.."
 
 # Frozen Cargo operations must not be preceded by rustup installing a toolchain.
 export RUSTUP_AUTO_INSTALL=0
@@ -69,6 +69,8 @@ for name in \
     project::darwin::long_unicode_names_produce_a_partial_listing_that_fits_the_wire \
     probe::receipt::storage::batch_names_cannot_resolve_through_an_alias_or_escape_the_directory \
     oversized_requests_keep_review_state_and_request_ids \
+    review_reopens_verify_before_using_warm_snapshots_and_keep_old_pins \
+    continued_review_pins_original_session_and_needs_the_exact_ancestor \
     files_v2_native_client recovery_v2_native_client viewport_v2_native_client; do
     /usr/bin/grep -Fxq "test $name ... ok" "$report" || fail "Required native test did not pass: $name"
 done

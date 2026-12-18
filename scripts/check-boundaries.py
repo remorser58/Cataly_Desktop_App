@@ -2,6 +2,7 @@
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 
 ALLOWED = {
@@ -25,9 +26,10 @@ def violations(metadata):
 
 
 if __name__ == "__main__":
-    data = subprocess.check_output([
-        "cargo", "metadata", "--format-version", "1", "--frozen", "--no-deps"
-    ])
+    data = subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--frozen", "--no-deps"],
+        cwd=Path(__file__).resolve().parent.parent,
+    )
     failures = list(violations(json.loads(data)))
     if failures:
         sys.exit("\n".join(failures))
