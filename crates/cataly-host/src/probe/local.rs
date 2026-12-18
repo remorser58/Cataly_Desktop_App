@@ -39,7 +39,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
@@ -755,14 +755,7 @@ impl Pipes {
         _permit: OwnedSemaphorePermit,
     ) -> Result<(), Failure> {
         timeout(START, async {
-            let mut marker = [0; MARKER.len()];
-            self.reader
-                .read_exact(&mut marker)
-                .await
-                .map_err(|_| Failure::Isolation)?;
-            if marker != MARKER {
-                return Err(Failure::Isolation);
-            }
+            supervise::expect_marker(&mut self.reader, MARKER).await?;
             setup(
                 &mut self.reader,
                 &mut self.line,

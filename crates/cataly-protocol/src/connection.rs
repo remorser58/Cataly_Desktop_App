@@ -28,7 +28,11 @@ impl HostRole {
     pub fn supported_here(self) -> bool {
         match self {
             Self::Files | Self::Recovery => cfg!(any(target_os = "linux", target_os = "macos")),
-            Self::Engine | Self::Sessions | Self::Workspace | Self::Local | Self::LocalHistory => {
+            Self::Engine => cfg!(any(
+                target_os = "linux",
+                all(target_os = "macos", feature = "macos-probe")
+            )),
+            Self::Sessions | Self::Workspace | Self::Local | Self::LocalHistory => {
                 cfg!(target_os = "linux")
             }
         }

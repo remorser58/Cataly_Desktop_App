@@ -3,6 +3,7 @@ use crate::probe::tests::{READY, STATE};
 use cataly_protocol::Reply;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
+use tokio::io::AsyncReadExt;
 
 async fn request(line: &str, headers: &str, body: &[u8]) -> Result<Vec<u8>, Failure> {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))

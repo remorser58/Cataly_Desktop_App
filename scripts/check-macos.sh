@@ -3,7 +3,16 @@
 set -eu
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-[ "$#" -eq 0 ] || fail "Usage: $0"
+probe=false
+engine=
+if [ "${1:-}" = --probe ]; then
+    probe=true
+    shift
+    case ${1:-} in
+        /*) engine=$1; shift ;;
+    esac
+fi
+[ "$#" -eq 0 ] || fail "Usage: $0 [--probe [/absolute/omp]]"
 [ "$(/usr/bin/uname -s)" = Darwin ] || fail 'This gate requires native macOS.'
 [ "$(/usr/bin/id -u)" != 0 ] || fail 'Run as an unprivileged developer account.'
 
@@ -54,15 +63,23 @@ cargo_native() {
     cargo "$subcommand" --frozen --target "$native" "$@"
 }
 report=$scratch/native-tests.log
-if cargo_native test -p cataly-core -p cataly-protocol -p cataly-host --tests -- --format pretty --color never > "$report"; then
+run_tests() {
+    if ! cargo_native test "$@" -- --format pretty --color never > "$report"; then
+        /bin/cat "$report" >&2
+        fail 'The native backend tests failed.'
+    fi
     /bin/cat "$report"
-else
-    /bin/cat "$report" >&2
-    fail 'The native backend tests failed.'
-fi
+}
 
 # A missing cfg-gated test, ignored test, or empty test binary is not a pass.
-for name in \
+require_passed() {
+    for name do
+        /usr/bin/grep -Fxq "test $name ... ok" "$report" || fail "Required native test did not pass: $name"
+    done
+}
+
+run_tests -p cataly-core -p cataly-protocol -p cataly-host --tests
+require_passed \
     connection::tests::unavailable_roles_do_not_exchange_openings_or_resume \
     macos_rejects_unavailable_roles_before_even_resolving_the_host \
     macos_accepts_system_paths_but_not_links_or_writable_ancestors \
@@ -71,12 +88,39 @@ for name in \
     oversized_requests_keep_review_state_and_request_ids \
     review_reopens_verify_before_using_warm_snapshots_and_keep_old_pins \
     continued_review_pins_original_session_and_needs_the_exact_ancestor \
-    files_v2_native_client recovery_v2_native_client viewport_v2_native_client; do
-    /usr/bin/grep -Fxq "test $name ... ok" "$report" || fail "Required native test did not pass: $name"
-done
+    pending_receipt_round_trips_and_existing_targets_are_preserved \
+    backup_rejects_busy_linked_and_damaged_sources_without_partial_targets \
+    probe::local::journal::snapshot::tests::nested_busy_or_unlisted_sources_leave_no_destination \
+    probe::local::journal::writer::competing_writer_and_replacement_do_not_inherit_authority \
+    aliased_spellings_never_reach_or_nest_inside_the_records \
+    probe::local::journal::snapshot::stage::tests::late_dangling_link_at_the_target_is_never_replaced \
+    discovery_reports_this_builds_roles_and_limits_without_claiming_readiness \
+    the_launcher_refuses_every_role_and_receipt_discovery_omits \
+    files_v2_native_client recovery_v2_native_client viewport_v2_native_client
 
 cargo_native build -p cataly-host --bin cataly-host --example offline_review --example offline_recovery
 built=$CARGO_TARGET_DIR/$native/debug
 "$built/examples/offline_review" "$built/cataly-host"
 "$built/examples/offline_recovery" "$built/cataly-host"
-printf 'Passed native macOS backend gate (%s).\n' "$native"
+if "$probe"; then
+    run_tests -p cataly-host --features macos-probe --bin cataly-host \
+        --test host_launch --test desktop --test native_wire --test macos_probe --test capabilities
+    require_passed engine_v2_native_client \
+        discovery_reports_this_builds_roles_and_limits_without_claiming_readiness \
+        the_launcher_refuses_every_role_and_receipt_discovery_omits \
+        probe::darwin::tests::profile_refuses_network_fork_and_outside_files_in_a_real_child \
+        probe::darwin::tests::descriptor_table_reports_open_files \
+        tests::macos_engine_check_reports_missing \
+        tests::macos_engine_rejects_relative_and_untrusted_paths \
+        tests::macos_engine_denies_actions_without_writes \
+        tests::macos_engine_rejects_receipt_before_resolving_host \
+        tests::macos_engine_check_and_cli_use_confined_peer
+    if [ -n "$engine" ]; then
+        export CATALY_OMP="$engine"
+        cargo_native test -p cataly-host --features macos-probe --test macos_probe -- \
+            --ignored --exact tests::macos_engine_check_live_omp --format pretty --color never > "$report" ||
+            { /bin/cat "$report" >&2; fail 'Live OMP diagnostic failed.'; }
+        require_passed tests::macos_engine_check_live_omp
+    fi
+fi
+printf 'Passed native macOS backend gate (%s, probe=%s).\n' "$native" "$probe"

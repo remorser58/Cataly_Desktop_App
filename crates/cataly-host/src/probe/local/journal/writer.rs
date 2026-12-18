@@ -1,13 +1,27 @@
 //! One writer per private receipt directory. Take ownership before the
 //! startup inventory, not on the first send after an old clean snapshot.
 use crate::probe::receipt::storage;
-use cataly_protocol::{Fault, RecoveryRecord};
-use std::{cell::Cell, fs::File, io, path::Path};
+use cataly_protocol::Fault;
+#[cfg(target_os = "linux")]
+use cataly_protocol::RecoveryRecord;
+#[cfg(target_os = "linux")]
+use std::cell::Cell;
+use std::{fs::File, io, path::Path};
 
+// Darwin only copies offline records, so it never reserves receipt slots.
 pub(in crate::probe::local) struct Writer<'a> {
     path: &'a str,
     lock: File,
+    #[cfg(target_os = "linux")]
     remaining: Cell<Option<usize>>,
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        // An in-flight fork may retain the open file description until
+        // exec. The directory lease ends with this owner, not that child.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl<'a> Writer<'a> {
@@ -23,12 +37,14 @@ impl<'a> Writer<'a> {
         let writer = Self {
             path,
             lock,
+            #[cfg(target_os = "linux")]
             remaining: Cell::new(None),
         };
         writer.verify()?;
         Ok(writer)
     }
 
+    #[cfg(target_os = "linux")]
     pub(in crate::probe::local) fn startup(&self) -> Result<Vec<RecoveryRecord>, Fault> {
         // A reservation may precede its file by an entire turn. A second scan
         // would give those slots back, so even a failed startup is final.
@@ -42,6 +58,7 @@ impl<'a> Writer<'a> {
         Ok(records)
     }
 
+    #[cfg(target_os = "linux")]
     pub(in crate::probe::local) fn reserve(&self, count: usize) -> Result<(), Fault> {
         let remaining = self
             .remaining
@@ -69,6 +86,7 @@ impl<'a> Writer<'a> {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn reservations_count_ignored_entries_and_cannot_be_refilled() {
     use std::os::unix::fs::PermissionsExt;
@@ -92,7 +110,8 @@ fn reservations_count_ignored_entries_and_cannot_be_refilled() {
 fn competing_writer_and_replacement_do_not_inherit_authority() {
     use std::os::unix::fs::DirBuilderExt;
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("records");
+    // Darwin's temporary directory is reached through the /var alias.
+    let path = root.path().canonicalize().unwrap().join("records");
     let create = || {
         std::fs::DirBuilder::new()
             .mode(0o700)
@@ -103,11 +122,17 @@ fn competing_writer_and_replacement_do_not_inherit_authority() {
     let first = Writer::acquire(&path).unwrap();
     assert!(matches!(Writer::acquire(&path), Err(Fault::Busy)));
     assert!(super::recovery(&path).unwrap().is_empty());
+    let inherited = first.lock.try_clone().unwrap();
     drop(first);
     let next = Writer::acquire(&path).unwrap();
+    drop(inherited);
+    assert!(matches!(Writer::acquire(&path), Err(Fault::Busy)));
     std::fs::rename(&path, root.path().join("old")).unwrap();
     create();
     assert_eq!(next.verify(), Err(Fault::Changed));
-    assert!(matches!(next.startup(), Err(Fault::Changed)));
-    assert_eq!(next.reserve(1), Err(Fault::Capacity));
+    #[cfg(target_os = "linux")]
+    {
+        assert!(matches!(next.startup(), Err(Fault::Changed)));
+        assert_eq!(next.reserve(1), Err(Fault::Capacity));
+    }
 }

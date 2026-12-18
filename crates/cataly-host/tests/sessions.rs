@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use cataly_protocol::{Fault, Reply, Request, SessionInfo, SessionPhase, call};
+use cataly_protocol::{Fault, Reply, Request, SessionInfo, SessionPhase, TURN_LIMIT, call};
 use serde_json::json;
 use std::fs;
 use std::net::Shutdown;
@@ -31,7 +31,13 @@ while IFS= read -r line; do
     rid=${rid%%\"*}
     reply_sid=$sid
     case "$next:$rid" in
-        probe:probe) next=state ;;
+        probe:probe)
+            next=state
+            if [ "$mode" = park ]; then
+                : > "$dir/$sid.parked" || exit 2
+                continue
+            fi
+            ;;
         state:state-[0-9]*)
             case "$mode" in
                 ok) ;;
@@ -115,15 +121,24 @@ impl Host {
         }
     }
 
-    fn open(&mut self, mode: &str) -> String {
+    fn set_mode(&self, mode: &str) {
         fs::write(self.dir.path().join("mode"), format!("{mode}\n")).unwrap();
+    }
+
+    fn begin_open(&mut self) -> String {
         let info = session(self.request(Request::OpenSession));
         assert_eq!((info.phase, info.revision), (SessionPhase::Opening, 0));
         let parts: Vec<_> = info.id.split('-').map(str::len).collect();
         assert_eq!(parts, [8, 4, 4, 4, 12]);
         assert!(info.id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()));
-        assert_eq!(self.wait(&info.id, SessionPhase::Ready).revision, 1);
         info.id
+    }
+
+    fn open(&mut self, mode: &str) -> String {
+        self.set_mode(mode);
+        let id = self.begin_open();
+        assert_eq!(self.wait(&id, SessionPhase::Ready).revision, 1);
+        id
     }
 
     fn refresh(&mut self, id: &str) -> Reply {
@@ -134,6 +149,17 @@ impl Host {
         self.request(Request::CloseSession { id: id.into() })
     }
 
+    fn assert_memory_starting(&mut self, expected: usize) {
+        let reply = self.request(Request::Memory);
+        assert!(
+            matches!(
+                reply,
+                Reply::Memory { starting, watching: false, .. } if starting as usize == expected
+            ),
+            "expected {expected} starting sessions and no memory watch, got {reply:?}"
+        );
+    }
+
     fn acknowledge(&mut self, seen: SessionInfo) {
         assert!(matches!(
             self.request(Request::AcknowledgeSession(seen)),
@@ -141,7 +167,7 @@ impl Host {
         ));
     }
 
-    fn finish(mut self) {
+    fn finish(&mut self) {
         self.socket.shutdown(Shutdown::Write).unwrap();
         let deadline = Instant::now() + LIMIT;
         let status = loop {
@@ -221,6 +247,86 @@ fn explicit_capacity_keeps_a_stalled_peer_out_of_the_control_path() {
     }
     host.close(&stalled);
     host.finish();
+}
+
+#[test]
+fn startup_cap_cancels_queued_sessions_without_launching_and_releases_the_next() {
+    use SessionPhase::*;
+    let mut host = Host::new();
+    let limit = (TURN_LIMIT + 1) as u32;
+    assert!(matches!(
+        host.request(Request::SetCapacity { jobs: limit }),
+        Reply::Capacity { jobs } if jobs == limit
+    ));
+
+    host.set_mode("park");
+    let opening: Vec<_> = (0..TURN_LIMIT).map(|_| host.begin_open()).collect();
+    let deadline = Instant::now() + LIMIT;
+    for id in &opening {
+        // Written after the initial get_state is received, but before any reply.
+        let parked = host.dir.path().join(format!("{id}.parked"));
+        while !parked.try_exists().unwrap() {
+            assert!(Instant::now() < deadline, "worker {id} did not park");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    let cancelled = host.begin_open();
+    host.assert_memory_starting(TURN_LIMIT + 1);
+    let cancelled_pid = host.dir.path().join(format!("{cancelled}.pid"));
+    assert!(matches!(
+        session(host.close(&cancelled)).phase,
+        Closing | Closed
+    ));
+    let closed = host.wait(&cancelled, Closed);
+    assert_eq!(
+        (closed.revision, closed.cause, closed.cleanup_failed),
+        (0, None, false)
+    );
+    assert!(
+        !cancelled_pid.try_exists().unwrap(),
+        "queued worker {cancelled} executed before close completed"
+    );
+    for id in &opening {
+        assert_eq!(host.wait(id, Opening).revision, 0);
+    }
+    host.assert_memory_starting(TURN_LIMIT);
+    host.acknowledge(closed);
+    assert!(matches!(
+        host.close(&cancelled),
+        Reply::Error(Fault::UnknownSession)
+    ));
+
+    // The replacement was admitted while all startup slots were still held.
+    // Closing one parked worker lets that queued request finish its handshake.
+    host.set_mode("ok");
+    let next = host.begin_open();
+    assert!(matches!(
+        host.request(Request::Sessions),
+        Reply::Sessions(rows) if rows.len() == TURN_LIMIT + 1
+            && rows.iter().all(|row| row.phase == Opening && row.revision == 0)
+            && rows.iter().any(|row| row.id == next)
+    ));
+    let released = &opening[0];
+    assert!(matches!(
+        session(host.close(released)).phase,
+        Closing | Closed
+    ));
+    assert_eq!(host.wait(released, Closed).revision, 0);
+    assert_eq!(host.wait(&next, Ready).revision, 1);
+    for id in &opening[1..] {
+        assert_eq!(host.wait(id, Opening).revision, 0);
+        session(host.close(id));
+    }
+    for id in &opening[1..] {
+        assert_eq!(host.wait(id, Closed).revision, 0);
+    }
+    host.assert_memory_starting(0);
+    host.finish();
+    assert!(
+        !cancelled_pid.try_exists().unwrap(),
+        "cancelled worker {cancelled} executed after close"
+    );
 }
 
 #[test]
@@ -453,6 +559,183 @@ fn watch_sessions_requires_a_hint_socket() {
         Reply::Error(Fault::Unsupported)
     ));
     host.finish();
+}
+
+#[test]
+#[ignore = "requires CATALY_OMP pointing to a trusted absolute OMP executable"]
+fn live_workspace_sessions() {
+    use SessionPhase::*;
+    use cataly_protocol::{Connection, Deadline, HostLaunch, MAX_JOBS, read_session_change};
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+    let engine =
+        std::env::var_os("CATALY_OMP").expect("set CATALY_OMP to a trusted OMP executable");
+    let engine = Path::new(&engine);
+    assert!(
+        engine.is_absolute(),
+        "CATALY_OMP must be absolute: {engine:?}"
+    );
+    let metadata = engine
+        .metadata()
+        .unwrap_or_else(|e| panic!("cannot inspect CATALY_OMP {engine:?}: {e}"));
+    assert!(
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+        "CATALY_OMP is not an executable regular file: {engine:?}"
+    );
+    let count = std::env::var_os("CATALY_SESSION_COUNT").map_or(2, |value| {
+        value
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| (1..=MAX_JOBS).contains(n))
+            .unwrap_or_else(|| panic!("CATALY_SESSION_COUNT must be in 1..={MAX_JOBS}: {value:?}"))
+    });
+
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(30);
+    let mut host = HostLaunch::Workspace { engine }
+        .spawn(Path::new(env!("CARGO_BIN_EXE_cataly-host")))
+        .unwrap_or_else(|e| panic!("could not launch workspace host for {count} sessions: {e}"));
+    // Reap even when a live engine or a transport assertion fails.
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let command = |connection: &mut Connection, action: &str, request| {
+            assert!(
+                Instant::now() < deadline,
+                "workspace deadline before {action} ({count} sessions)"
+            );
+            let reply = connection
+                .call(request)
+                .unwrap_or_else(|e| panic!("{action} transport failed ({count} sessions): {e}"));
+            assert!(
+                Instant::now() < deadline,
+                "workspace deadline during {action} ({count} sessions): {reply:?}"
+            );
+            reply
+        };
+        let connection = &mut host.connection;
+        let limit = command(
+            connection,
+            "set capacity",
+            Request::SetCapacity { jobs: count as u32 },
+        );
+        assert!(
+            matches!(limit, Reply::Capacity { jobs } if jobs as usize == count),
+            "set capacity for {count} sessions: {limit:?}"
+        );
+
+        let mut ids = Vec::with_capacity(count);
+        for i in 1..=count {
+            let reply = command(connection, "open", Request::OpenSession);
+            let Reply::Session(info) = reply else {
+                panic!("open {i}/{count} failed: {reply:?}");
+            };
+            assert_eq!(
+                (info.phase, info.revision),
+                (Opening, 0),
+                "open {i}/{count}: {info:?}"
+            );
+            assert!(
+                !ids.contains(&info.id),
+                "duplicate workspace session: {}",
+                info.id
+            );
+            ids.push(info.id);
+        }
+
+        let mut hints = Deadline::new(
+            host.hints.as_ref().expect("workspace hint socket"),
+            deadline,
+        );
+        let mut armed = false;
+        let mut await_rows = |connection: &mut Connection, phase, revision| {
+            let mut last = Vec::new();
+            loop {
+                if armed {
+                    read_session_change(&mut hints).unwrap_or_else(|e| {
+                        panic!("waiting for {count} workspace rows at {phase:?}/{revision}: {e}; last snapshot: {last:?}")
+                    });
+                }
+                let reply = command(connection, "watch sessions", Request::WatchSessions);
+                armed = true;
+                let Reply::Sessions(rows) = reply else {
+                    panic!("watch for {phase:?}/{revision} failed: {reply:?}");
+                };
+                assert!(
+                    rows.len() == count
+                        && rows.iter().all(|row| ids.contains(&row.id)
+                            && row.phase != Lost
+                            && (row.phase != Closed || phase == Closed)
+                            && row.revision <= revision),
+                    "unexpected workspace rows while waiting for {count} at {phase:?}/{revision}: {rows:?}"
+                );
+                if rows
+                    .iter()
+                    .all(|row| row.phase == phase && row.revision == revision)
+                {
+                    return rows;
+                }
+                last = rows;
+            }
+        };
+
+        await_rows(connection, Ready, 1);
+        let ready = start.elapsed();
+        // Calls are ordered on the control socket, but the workers refresh independently.
+        for id in &ids {
+            let reply = command(
+                connection,
+                "refresh",
+                Request::RefreshSession { id: id.clone() },
+            );
+            assert!(
+                matches!(&reply, Reply::Session(row) if row.id == *id && row.phase == Checking && row.revision == 1),
+                "refresh {id}: {reply:?}"
+            );
+        }
+        await_rows(connection, Ready, 2);
+        let refreshed = start.elapsed();
+        for id in &ids {
+            let reply = command(
+                connection,
+                "close",
+                Request::CloseSession { id: id.clone() },
+            );
+            assert!(
+                matches!(&reply, Reply::Session(row) if row.id == *id && matches!(row.phase, Closing | Closed) && row.revision == 2),
+                "close {id}: {reply:?}"
+            );
+        }
+        let terminal = await_rows(connection, Closed, 2);
+        let closed = start.elapsed();
+        for row in terminal {
+            assert_eq!((row.cause, row.cleanup_failed), (None, false), "{row:?}");
+            let id = row.id.clone();
+            let reply = command(connection, "acknowledge", Request::AcknowledgeSession(row));
+            assert!(
+                matches!(&reply, Reply::Acknowledged { id: actual } if *actual == id),
+                "acknowledge {id}: {reply:?}"
+            );
+        }
+        let reply = command(connection, "final snapshot", Request::Sessions);
+        assert!(
+            matches!(&reply, Reply::Sessions(rows) if rows.is_empty()),
+            "final snapshot: {reply:?}"
+        );
+        (ready, refreshed, closed)
+    }));
+    let status = host.shutdown();
+    let (ready, refreshed, closed) = match result {
+        Ok(timings) => timings,
+        Err(panic) => resume_unwind(panic),
+    };
+    let status = status.expect("reap workspace host");
+    assert!(
+        status.success(),
+        "workspace host exit for {count} sessions: {status}"
+    );
+    eprintln!(
+        "workspace sessions={count}: ready={ready:?}, refreshed={refreshed:?}, closed={closed:?}, reaped={:?} (from start)",
+        start.elapsed()
+    );
 }
 
 #[test]

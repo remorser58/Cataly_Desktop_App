@@ -5,6 +5,8 @@ mod notify;
 
 pub(crate) use notify::Watch;
 
+use cataly_core::pressure::{Pressure, Sample};
+use cataly_protocol::{MemoryLevel, Reply};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::Path;
@@ -18,6 +20,25 @@ pub(super) fn available() -> io::Result<u64> {
         Path::new(MEMBERSHIP),
         Path::new(ROOT),
     )
+}
+
+pub(super) fn snapshot(starting: usize, watching: bool) -> Reply {
+    let available = available().ok();
+    let sample = Sample::new(available, starting);
+    Reply::Memory {
+        available,
+        starting: starting as u32,
+        watching,
+        level: match sample.level() {
+            Pressure::Normal => MemoryLevel::Normal,
+            Pressure::Reclaim => MemoryLevel::Reclaim,
+            Pressure::Limited => MemoryLevel::Limited,
+            Pressure::Critical => MemoryLevel::Critical,
+            Pressure::Unknown => MemoryLevel::Unknown,
+        },
+        can_launch: sample.allows(true),
+        can_continue: sample.allows(false),
+    }
 }
 
 fn measure(meminfo: &Path, membership: &Path, root: &Path) -> io::Result<u64> {

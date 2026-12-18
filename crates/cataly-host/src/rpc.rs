@@ -7,15 +7,15 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
 pub(crate) const GET_STATE: &[u8] = b"{\"type\":\"get_state\",\"id\":\"probe\"}\n";
 // Only the diagnostic can dispatch this fixed pair. No user text enters RPC.
 #[cfg(target_os = "linux")]
 pub(crate) const CANCEL_PAIR: &[u8] = b"{\"type\":\"bash\",\"id\":\"job\",\"command\":\"sleep 2\"}\n{\"type\":\"abort_bash\",\"id\":\"cancel\"}\n";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
 pub(crate) const MODEL: &str = "cataly-local/offline";
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
 #[derive(Clone, Copy)]
 pub(crate) struct LocalRoute<'a> {
     pub model: &'a str,
@@ -27,7 +27,7 @@ pub(crate) struct LocalRoute<'a> {
 
 pub(crate) enum Expected<'a> {
     Replay(&'a str),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
     Probe(&'a str),
     #[cfg(target_os = "linux")]
     LocalModel(LocalRoute<'a>),
@@ -79,7 +79,7 @@ struct StateData<'a> {
     session_id: Cow<'a, str>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProbeData<'a> {
@@ -99,7 +99,7 @@ struct ProbeData<'a> {
     model: &'a RawValue,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
 #[derive(Deserialize)]
 struct ModelData<'a> {
     #[serde(borrow)]
@@ -157,18 +157,25 @@ fn decode_response(frame: &Frame<'_>, session: &str, expected: Expected<'_>) -> 
 
     let command = frame.command.as_ref().ok_or(())?.0.as_ref();
     let success = frame.success.ok_or(())?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe"))))]
     let Expected::Replay(request) = expected;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
     let request = match expected {
         Expected::Replay(request) => request,
-        Expected::Probe(pending) if command == "get_state" && success && id == pending => {
-            return decode_probe(frame.data, session, MODEL, None);
+        Expected::Probe(pending) => {
+            if command != "get_state" || !success || id != pending {
+                return Err(());
+            }
+            return decode_probe(frame.data, session, None);
         }
-        Expected::LocalModel(route) if command == "get_state" && success && id == "probe" => {
-            return decode_probe(frame.data, session, route.model, Some(route));
+        #[cfg(target_os = "linux")]
+        Expected::LocalModel(route) => {
+            if command != "get_state" || !success || id != "probe" {
+                return Err(());
+            }
+            return decode_probe(frame.data, session, Some(route));
         }
-        Expected::Probe(_) | Expected::LocalModel(..) => return Err(()),
+        #[cfg(target_os = "linux")]
         Expected::Cancellation => {
             return match (command, id, success) {
                 ("abort_bash", "cancel", _) => Ok(Signal::AbortReply(success)),
@@ -194,16 +201,15 @@ fn decode_response(frame: &Frame<'_>, session: &str, expected: Expected<'_>) -> 
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
 fn decode_probe(
     data: Option<&RawValue>,
     session: &str,
-    expected_model: &str,
     route: Option<LocalRoute<'_>>,
 ) -> Result<Signal, ()> {
     let state: ProbeData<'_> = decode_object(data.ok_or(())?.get())?;
     let model: ModelData<'_> = decode_object(state.model.get())?;
-    let (provider, id) = expected_model.split_once('/').ok_or(())?;
+    let (provider, id) = route.map_or(MODEL, |r| r.model).split_once('/').ok_or(())?;
     if let Some(route) = route {
         // Inspect the effective route, not just the selector. A local alias
         // may collide with a catalog model or pick up provider defaults.
@@ -267,7 +273,7 @@ fn decode_probe(
     Ok(Signal::Session)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
 fn session_location(
     file: Option<Text<'_>>,
     directory: Option<&std::path::Path>,

@@ -143,6 +143,7 @@ pub(crate) fn cli(mode: &str, args: impl Iterator<Item = OsString>) -> ExitCode 
                 ErrorKind::AlreadyExists => "exists",
                 ErrorKind::InvalidInput => "invalid-input",
                 ErrorKind::InvalidData => "integrity",
+                ErrorKind::Unsupported => "unsupported",
                 ErrorKind::FileTooLarge => "capacity",
                 _ => "unavailable",
             };
@@ -152,5 +153,111 @@ pub(crate) fn cli(mode: &str, args: impl Iterator<Item = OsString>) -> ExitCode 
             );
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preserve;
+    use std::fs::{self, File, Permissions};
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    const RECEIPT: &str = "custom.check";
+
+    fn private(path: &Path) {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+
+    fn write_private(path: &Path, data: &[u8]) {
+        fs::write(path, data).unwrap();
+        fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // Canonical spelling: Darwin's temporary directory is behind /var.
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap().join("private");
+        private(&base);
+        let src = base.join("records");
+        private(&src);
+        let body = format!(
+            "{{\"state\":\"OfflineCheckV1\",\"session\":\"{}\",\"digest\":{:?}}}\n",
+            "11111111-1111-4111-8111-111111111111", [7u8; 32]
+        );
+        write_private(&src.join(RECEIPT), body.as_bytes());
+        (dir, base, src)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn restore_requires_the_retained_digest_and_never_publishes_a_mismatch() {
+        let (_dir, base, src) = fixture();
+        let snapshot = base.join("snapshot");
+        let report = preserve(&src, None, Some(&snapshot), false).unwrap();
+        assert_eq!((report.records, report.unresolved), (1, 1));
+        let verified = preserve(&snapshot, Some(report.digest), None, false).unwrap();
+        assert!(verified == report);
+
+        let mut wrong = report.digest;
+        wrong[31] ^= 1;
+        let restored = base.join("restored");
+        for dest in [None, Some(restored.as_path())] {
+            let err = preserve(&snapshot, Some(wrong), dest, false).err().unwrap();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        }
+        assert_eq!(names(&base), ["records", "snapshot"]);
+        // Restoring over the live directory is a collision, not a merge.
+        let err = preserve(&snapshot, Some(report.digest), Some(&src), false)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(names(&src), [RECEIPT]);
+        let restored_report =
+            preserve(&snapshot, Some(report.digest), Some(&restored), false).unwrap();
+        assert!(restored_report == report);
+        assert_eq!(
+            fs::read(restored.join(RECEIPT)).unwrap(),
+            fs::read(src.join(RECEIPT)).unwrap()
+        );
+    }
+
+    #[test]
+    fn nested_busy_or_unlisted_sources_leave_no_destination() {
+        let (_dir, base, src) = fixture();
+        let dest = base.join("snapshot");
+        let nested = src.join("snapshot");
+        let err = preserve(&src, None, Some(&nested), false).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(names(&src), [RECEIPT]);
+
+        let writer = File::open(&src).unwrap();
+        writer.try_lock().unwrap();
+        let err = preserve(&src, None, Some(&dest), false).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::WouldBlock);
+        writer.unlock().unwrap();
+        drop(writer);
+        assert_eq!(names(&base), ["records"]);
+
+        // A transcript is copied only on request and only with its receipt.
+        let orphan = src.join("22222222-2222-4222-8222-222222222222.jsonl");
+        write_private(&orphan, b"{}\n");
+        for history in [false, true] {
+            let err = preserve(&src, None, Some(&dest), history).err().unwrap();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        }
+        assert_eq!(names(&base), ["records"]);
+        fs::remove_file(&orphan).unwrap();
+        preserve(&src, None, Some(&dest), true).unwrap();
+        assert_eq!(names(&dest), [RECEIPT]);
     }
 }

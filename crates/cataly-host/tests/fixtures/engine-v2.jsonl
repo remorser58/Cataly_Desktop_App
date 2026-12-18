@@ -1,0 +1,4 @@
+{"send":{"version":2,"id":0,"body":{"Connect":"Engine"}}}
+{"receive":{"version":2,"id":0,"body":{"role":"Engine","hints":false,"standby":false,"max_text":0,"max_review_files":0,"turn_limit":0}}}
+{"send":{"version":2,"id":1,"body":"PrepareCancel"}}
+{"receive":{"version":2,"id":1,"body":{"Error":"Denied"}}}

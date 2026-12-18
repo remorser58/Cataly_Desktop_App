@@ -1,26 +1,76 @@
-//! Disposable Linux OMP sessions. Only a trusted executable supplied by
-//! the operator runs here; the private home is not an OS security sandbox.
+//! Host operations. A private home alone is not an OS security sandbox.
 
+#[cfg(all(target_os = "macos", feature = "macos-probe"))]
+pub(super) mod darwin;
 pub(super) mod hub;
+#[cfg(target_os = "linux")]
 pub(super) mod local;
+#[cfg(target_os = "linux")]
 mod memory;
+#[cfg(target_os = "linux")]
 pub(super) mod receipt;
+#[cfg(target_os = "linux")]
 mod review;
+#[cfg(target_os = "linux")]
 mod sandbox;
+#[cfg(target_os = "linux")]
 pub(super) mod sessions;
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 mod supervise;
 
+#[cfg(target_os = "macos")]
+mod receipt {
+    pub(super) mod storage;
+}
+#[cfg(target_os = "macos")]
+pub(super) mod local {
+    mod apply_record;
+    mod check {
+        pub(super) mod journal;
+    }
+    pub(crate) mod history;
+    mod journal;
+    pub(crate) use apply_record::inspect_apply;
+    pub(crate) use check::journal::inspect as inspect_check;
+    pub(crate) use journal::{
+        inspect, inspect_records, record_detail, recover, recovery, review_source, snapshot,
+    };
+}
+
+// Session, challenge and staging names all use fresh OS entropy. No procfs
+// dependency or reusable per-process RNG state.
+fn session_id() -> std::io::Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| std::io::ErrorKind::Other)?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut id = String::with_capacity(36);
+    for (i, byte) in bytes.into_iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            id.push('-');
+        }
+        id.push(HEX[usize::from(byte >> 4)] as char);
+        id.push(HEX[usize::from(byte & 15)] as char);
+    }
+    Ok(id)
+}
+
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 use cataly_protocol::{self as wire, Fault, Reply, Request};
+#[cfg(target_os = "linux")]
 use review::Review;
-use std::os::unix::net::UnixStream;
-
-use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::time::Duration;
-
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+use std::{
+    fs::{self, Permissions},
+    os::unix::{fs::PermissionsExt, net::UnixStream},
+    path::Path,
+    time::Duration,
+};
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 use tokio::process::Command;
 
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 #[derive(Debug, PartialEq, Eq)]
 enum Failure {
     Missing,
@@ -35,18 +85,24 @@ enum Failure {
     Storage,
     Exit,
     Cleanup,
+    #[cfg(target_os = "linux")]
     Terminal,
+    #[cfg(target_os = "linux")]
     Denied,
+    #[cfg(target_os = "linux")]
     ProviderHold(cataly_protocol::ProviderHold),
+    #[cfg(target_os = "linux")]
     Cancellation,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 pub(super) enum Mode<'a> {
     Status,
     Cancel(Option<&'a Path>),
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn run(engine: &Path, mode: Mode<'_>) -> Result<(), &'static str> {
     check(engine, mode).map_err(|error| match error {
         Failure::Missing => "OMP executable not found",
@@ -68,12 +124,38 @@ pub(super) fn run(engine: &Path, mode: Mode<'_>) -> Result<(), &'static str> {
     })
 }
 
-fn session_id() -> std::io::Result<String> {
-    let mut id = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
-    id.truncate(id.trim_end().len());
-    Ok(id)
+#[cfg(all(target_os = "macos", feature = "macos-probe"))]
+pub(super) fn status(engine: &Path) -> Result<(), Fault> {
+    let session = session_id().map_err(|_| Fault::Unavailable)?;
+    execute(engine, &session).map_err(|failure| match failure {
+        Failure::Missing => Fault::Missing,
+        Failure::Isolation | Failure::Profile => Fault::Isolation,
+        Failure::Cleanup => Fault::Cleanup,
+        Failure::Storage => Fault::Storage,
+        Failure::Deadline => Fault::Deadline,
+        Failure::Protocol | Failure::Truncated | Failure::Oversize => Fault::Protocol,
+        Failure::Exit => Fault::Exited,
+        Failure::Io | Failure::Spawn => Fault::Unavailable,
+    })
 }
 
+#[cfg(all(target_os = "macos", feature = "macos-probe"))]
+pub(super) fn desktop(
+    engine: &Path,
+    channel: &mut UnixStream,
+    path: Option<&Path>,
+) -> std::io::Result<()> {
+    let frame = || wire::Deadline::new(channel, std::time::Instant::now() + Duration::from_secs(5));
+    let reply = match wire::receive(&mut frame(), 1)? {
+        Request::Check if path.is_none() => {
+            status(engine).map_or_else(Reply::Error, |()| Reply::Checked)
+        }
+        _ => Reply::Error(Fault::Denied),
+    };
+    wire::respond(&mut frame(), 1, reply)
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn desktop(
     engine: &Path,
     channel: &mut UnixStream,
@@ -106,6 +188,7 @@ pub(super) fn desktop(
     wire::respond(&mut wire::Deadline::new(channel, ipc()), id, reply)
 }
 
+#[cfg(target_os = "linux")]
 fn command_outcome(outcome: cataly_core::Outcome) -> wire::CommandOutcome {
     use cataly_core::Outcome;
     use wire::CommandOutcome;
@@ -117,6 +200,7 @@ fn command_outcome(outcome: cataly_core::Outcome) -> wire::CommandOutcome {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn diagnostic_reply(
     result: Result<(), Failure>,
     review: Option<&cataly_core::CancelCheck>,
@@ -145,6 +229,7 @@ fn diagnostic_reply(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check(engine: &Path, mode: Mode<'_>) -> Result<(), Failure> {
     let session = session_id().map_err(|_| Failure::Profile)?;
     let (mut review, path) = match mode {
@@ -168,27 +253,55 @@ fn check(engine: &Path, mode: Mode<'_>) -> Result<(), Failure> {
     result
 }
 
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 const PROBE_BUDGET: Duration = Duration::from_secs(8);
 
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 fn private_home() -> Result<tempfile::TempDir, Failure> {
     let home = tempfile::Builder::new()
         .prefix("cataly-probe-")
         .permissions(Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")
+        .tempdir_in(if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        })
         .map_err(|_| Failure::Profile)?;
-    prepare_profile(home.path()).map_err(|_| Failure::Profile)?;
+    if prepare_profile(home.path()).is_err() {
+        home.close().map_err(|_| Failure::Cleanup)?;
+        return Err(Failure::Profile);
+    }
     Ok(home)
 }
 
-fn execute(engine: &Path, session: &str, review: Option<&mut Review>) -> Result<(), Failure> {
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+fn execute(
+    engine: &Path,
+    session: &str,
+    #[cfg(target_os = "linux")] review: Option<&mut Review>,
+) -> Result<(), Failure> {
     let home = private_home()?;
-    let command = prepare(
+    let result = execute_in(
         engine,
         home.path(),
         session,
-        crate::rpc::MODEL,
-        Profile::Ephemeral,
+        #[cfg(target_os = "linux")]
+        review,
     );
+    home.close().map_err(|_| Failure::Cleanup).and(result)
+}
+
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+fn execute_in(
+    engine: &Path,
+    home: &Path,
+    session: &str,
+    #[cfg(target_os = "linux")] review: Option<&mut Review>,
+) -> Result<(), Failure> {
+    #[cfg(target_os = "macos")]
+    let command = darwin::command(engine, home, session)?;
+    #[cfg(target_os = "linux")]
+    let command = prepare_diagnostic(engine, home, session);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -196,16 +309,20 @@ fn execute(engine: &Path, session: &str, review: Option<&mut Review>) -> Result<
         .map_err(|_| Failure::Io)?;
     // This one-shot CLI owns exactly one process tree. OMP may detach a
     // worker daemon that can recreate its home after the leader has exited.
+    #[cfg(target_os = "linux")]
     rustix::process::set_child_subreaper(Some(rustix::process::Pid::INIT))
         .map_err(|_| Failure::Isolation)?;
-    let result = runtime.block_on(async {
+    #[cfg(target_os = "linux")]
+    return runtime.block_on(async {
         let result = supervise::run(command, session, PROBE_BUDGET, review).await;
         reap_descendants().await?;
         result
     });
-    home.close().map_err(|_| Failure::Cleanup).and(result)
+    #[cfg(target_os = "macos")]
+    runtime.block_on(supervise::run(command, session, PROBE_BUDGET))
 }
 
+#[cfg(target_os = "linux")]
 async fn reap_descendants() -> Result<(), Failure> {
     use rustix::io::Errno;
     use rustix::process::{WaitOptions, wait};
@@ -228,6 +345,7 @@ async fn reap_descendants() -> Result<(), Failure> {
     }
 }
 
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 fn prepare_profile(home: &Path) -> std::io::Result<()> {
     let cwd = home.join("workspace");
     let agent = home.join(".omp/agent");
@@ -254,40 +372,68 @@ fn prepare_profile(home: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Profile {
     Ephemeral,
+    #[cfg(target_os = "linux")]
     Archive,
+    #[cfg(target_os = "linux")]
     Resume,
+    #[cfg(target_os = "linux")]
     Draft,
 }
 
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+fn prepare_diagnostic(engine: &Path, home: &Path, session: &str) -> Command {
+    // Avoid optimizing cold RPC setup across a burst of Bun processes.
+    // Model turns, even a user-defined model named "offline", never use this.
+    let mut command = prepare(engine, home, session, crate::rpc::MODEL, Profile::Ephemeral);
+    #[cfg(target_os = "linux")]
+    command.env("BUN_JSC_useDFGJIT", "0");
+    #[cfg(target_os = "macos")]
+    command.env("BUN_JSC_useJIT", "0");
+    command
+}
+
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 fn prepare(engine: &Path, home: &Path, session: &str, model: &str, profile: Profile) -> Command {
     let mut command = Command::new(engine);
-    if matches!(profile, Profile::Archive | Profile::Resume) {
-        command.arg("--session-dir").arg(home.join("history"));
-    } else {
-        command.arg("--no-session");
-    }
-    if profile == Profile::Resume {
-        // Never --restore (which can replay unfinished work) or --continue
-        // (which chooses a file). Only the staged immutable snapshot is eligible.
-        command
-            .arg("--resume")
-            .arg(home.join(format!("history/cataly_{session}.jsonl")));
-    } else {
-        command.arg("--session-id").arg(session);
-    }
-    if profile == Profile::Draft {
-        command.args(["--tools", "write"]);
+    command.env_clear();
+    match profile {
+        Profile::Ephemeral => {
+            command.args(["--no-session", "--session-id", session]);
+        }
+        #[cfg(target_os = "linux")]
+        Profile::Draft => {
+            command.args(["--no-session", "--session-id", session, "--tools", "write"]);
+        }
+        #[cfg(target_os = "linux")]
+        Profile::Archive | Profile::Resume => {
+            command.arg("--session-dir").arg(home.join("history"));
+            if profile == Profile::Resume {
+                // Only the staged copy, never --restore or --continue.
+                command
+                    .arg("--resume")
+                    .arg(home.join(format!("history/cataly_{session}.jsonl")));
+            } else {
+                command.arg("--session-id").arg(session);
+            }
+        }
     }
     command
         .current_dir(home.join("workspace"))
-        .env_clear()
         .env("HOME", home)
         .env("TMPDIR", home)
         .env("PATH", "/usr/bin:/bin")
-        .env("LANG", "C.UTF-8")
+        .env(
+            "LANG",
+            if cfg!(target_os = "macos") {
+                "en_US.UTF-8"
+            } else {
+                "C.UTF-8"
+            },
+        )
         .env("PI_BASH_NO_LOGIN", "1")
         // Tool-free RPC needs neither a full CPU pool nor a full filesystem
         // pool per OMP process. Leave the engine's CPU affinity untouched.
@@ -312,5 +458,5 @@ fn prepare(engine: &Path, home: &Path, session: &str, model: &str, profile: Prof
     command
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;

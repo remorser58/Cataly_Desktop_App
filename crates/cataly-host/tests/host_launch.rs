@@ -203,6 +203,7 @@ fn macos_rejects_unavailable_roles_before_even_resolving_the_host() {
     };
     for host in [Path::new(HOST), Path::new("relative")] {
         for (role, launch) in [
+            #[cfg(not(feature = "macos-probe"))]
             (
                 HostRole::Engine,
                 HostLaunch::Engine {

@@ -1,8 +1,11 @@
 //! Stage beside the destination. Only the final NOREPLACE rename makes the
 //! snapshot visible at its requested name; absolute paths never direct writes.
+//! Darwin publishes through renameatx_np(RENAME_EXCL) and fails without it.
 use crate::probe::receipt::storage;
 use crate::project::{unchanged, valid_abs};
-use rustix::fs::{self, AtFlags, Dir, Mode, OFlags, RenameFlags, ResolveFlags, Stat};
+#[cfg(target_os = "linux")]
+use rustix::fs::ResolveFlags;
+use rustix::fs::{self, AtFlags, Dir, Mode, OFlags, RenameFlags, Stat};
 use rustix::io::Errno;
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
@@ -30,7 +33,11 @@ pub(super) struct Stage {
 // four concurrent syncs for a batch, including the calling thread. The
 // scope joins all writers even when a barrier or thread creation fails.
 fn sync_batch(files: &[File]) -> io::Result<()> {
-    let sync = |group: &[File]| group.iter().try_for_each(File::sync_all);
+    let sync = |group: &[File]| {
+        group
+            .iter()
+            .try_for_each(|file| fs::fsync(file).map_err(io::Error::from))
+    };
     if files.len() < 8 {
         return sync(files);
     }
@@ -54,8 +61,41 @@ fn leaf(path: &Path) -> &OsStr {
     path.file_name().expect("validated non-root path")
 }
 
-fn resolve() -> ResolveFlags {
-    ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS
+// Darwin's fsync may leave file data in the drive cache. One full barrier on
+// a directory flushes it for every file synced before, then commits names.
+fn barrier(dir: &File) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    fs::fsync(dir)?;
+    #[cfg(target_os = "macos")]
+    fs::fcntl_fullfsync(dir)?;
+    Ok(())
+}
+
+// Callers pass one validated component. Linux resolves it strictly beneath
+// the held directory. Darwin has no openat2: the callers' NOFOLLOW guards the
+// only lookup, and bound() or check_at rechecks device, spelling and links.
+fn open_at(dir: &impl AsFd, name: &str, flags: OFlags, mode: Mode) -> io::Result<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    let fd = fs::openat2(
+        dir,
+        name,
+        flags,
+        mode,
+        ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+    )?;
+    #[cfg(target_os = "macos")]
+    let fd = fs::openat(dir, name, flags, mode)?;
+    Ok(fd)
+}
+
+// Linux pins even if a restrictive umask left the directory unreadable.
+// Darwin has no O_PATH; such a directory is left empty and nothing publishes.
+fn pin_flags() -> OFlags {
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    #[cfg(target_os = "macos")]
+    let access = OFlags::RDONLY;
+    access | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW
 }
 
 fn remove_if_unchanged(dir: &impl AsFd, name: &OsStr, st: &Stat, flags: AtFlags) {
@@ -73,6 +113,18 @@ impl Stage {
         let (fd, stamp) = storage::pin_dir(base.to_str().ok_or(ErrorKind::InvalidInput)?)?;
         let parent = storage::directory_file(&fd, &stamp)?;
         drop(fd);
+        // HFS+ may rewrite a newly created Unicode leaf into decomposed
+        // form. Refuse before staging, not after a visible rename whose
+        // spelling would fail the required exact binding check.
+        #[cfg(target_os = "macos")]
+        if !leaf(target).is_ascii()
+            && fs::fstatfs(&parent)?
+                .f_fstypename
+                .map(|c| c as u8)
+                .starts_with(b"hfs\0")
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         match fs::statat(&parent, leaf(target), AtFlags::SYMLINK_NOFOLLOW) {
             Err(Errno::NOENT) => {}
             Err(err) => return Err(err.into()),
@@ -85,15 +137,8 @@ impl Stage {
             return Err(ErrorKind::InvalidInput.into());
         }
         fs::mkdirat(&parent, &name, Mode::from_raw_mode(0o700))?;
-        // Pin even if a restrictive umask left the directory unreadable. If
-        // the name is already gone or replaced by a link, don't remove it.
-        let dir = fs::openat2(
-            &parent,
-            &name,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-            resolve(),
-        )?;
+        // If the name is already gone or replaced by a link, don't remove it.
+        let dir = open_at(&parent, &name, pin_flags(), Mode::empty())?;
         let stage = Self {
             parent,
             dir,
@@ -138,13 +183,14 @@ impl Stage {
         self.bound(&self.path)?;
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-        let mut file = File::from(fs::openat2(
-            &self.dir,
-            name,
-            flags,
-            Mode::RUSR | Mode::WUSR,
-            resolve(),
-        )?);
+        let mut file = match open_at(&self.dir, name, flags, Mode::RUSR | Mode::WUSR) {
+            // Two source names can fold together on the destination volume.
+            // The requested destination itself is still absent.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            result => File::from(result?),
+        };
         let write = (|| {
             storage::check_at(&self.dir, name, &fs::fstat(&file)?)?;
             file.write_all(data)
@@ -195,7 +241,7 @@ impl Stage {
             return Err(ErrorKind::AlreadyExists.into());
         }
         self.sync_files()?;
-        storage::directory_file(&self.dir, &fs::fstat(&self.dir)?)?.sync_all()?;
+        barrier(&storage::directory_file(&self.dir, &fs::fstat(&self.dir)?)?)?;
         self.verify(&self.path)?;
         fs::renameat_with(
             &self.parent,
@@ -207,7 +253,7 @@ impl Stage {
         // The records may now be in use. Report any durability or binding
         // failure, but never dismantle a visible snapshot on the way out.
         self.published.set(true);
-        self.parent.sync_all()?;
+        barrier(&self.parent)?;
         self.verify(&self.target)
     }
 }
@@ -230,23 +276,114 @@ impl Drop for Stage {
 mod tests {
     use super::Stage;
     use std::fs;
+    use std::io::ErrorKind;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    // Darwin's temporary directory is reached through the /var alias, which
+    // the pinned lookups refuse. Use the spelling the kernel reports.
+    fn temp() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        (dir, root)
+    }
 
     fn private(path: &Path) {
         fs::DirBuilder::new().mode(0o700).create(path).unwrap();
     }
 
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
     #[test]
-    fn late_collision_never_replaces_even_an_empty_directory() {
-        let root = tempfile::tempdir().unwrap();
-        let base = root.path().join("private");
+    fn published_snapshot_is_private_complete_and_outlives_the_stage() {
+        let (_dir, root) = temp();
+        let base = root.join("private");
+        private(&base);
+        let target = base.join("snapshot");
+        let stage = Stage::new(&target).unwrap();
+        let path = stage.path().to_owned();
+        assert_eq!(path.parent(), Some(base.as_path()));
+        stage.put("a.check", b"one").unwrap();
+        stage.put("b.check", b"two").unwrap();
+        stage.publish().unwrap();
+        assert_eq!(
+            stage.publish().unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert!(stage.put("c.check", b"late").is_err());
+        drop(stage);
+        assert!(!path.exists());
+        assert_eq!(mode(&target), 0o700);
+        for (name, data) in [("a.check", b"one"), ("b.check", b"two")] {
+            assert_eq!(fs::read(target.join(name)).unwrap(), data);
+            assert_eq!(mode(&target.join(name)), 0o600);
+        }
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn late_dangling_link_at_the_target_is_never_replaced() {
+        let (_dir, root) = temp();
+        let base = root.join("private");
         private(&base);
         let target = base.join("snapshot");
         let stage = Stage::new(&target).unwrap();
         let path = stage.path().to_owned();
         stage.put("record", b"one").unwrap();
-        assert!(stage.put("record", b"two").is_err());
+        symlink(base.join("absent"), &target).unwrap();
+        assert!(stage.publish().is_err());
+        drop(stage);
+        assert_eq!(fs::read_link(&target).unwrap(), base.join("absent"));
+        assert!(!path.exists());
+        assert!(!base.join("absent").exists());
+    }
+
+    #[test]
+    fn aliased_linked_or_shared_parents_are_refused_before_any_write() {
+        let (_dir, root) = temp();
+        let base = root.join("private");
+        private(&base);
+        let shared = root.join("shared");
+        private(&shared);
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&base, root.join("link")).unwrap();
+        for target in [
+            root.join("PRIVATE").join("snapshot"),
+            root.join("link").join("snapshot"),
+            shared.join("snapshot"),
+            base.join("..").join("private").join("snapshot"),
+            PathBuf::from("snapshot"),
+            base.clone(),
+        ] {
+            assert!(Stage::new(&target).is_err(), "{target:?}");
+        }
+        // A case-insensitive volume resolves a different spelling to an
+        // existing entry; that is a collision, not a new name.
+        private(&base.join("snapshot"));
+        if base.join("SNAPSHOT").symlink_metadata().is_ok() {
+            let err = Stage::new(&base.join("SNAPSHOT")).err().unwrap();
+            assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        }
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn late_collision_never_replaces_even_an_empty_directory() {
+        let (_dir, root) = temp();
+        let base = root.join("private");
+        private(&base);
+        let target = base.join("snapshot");
+        let stage = Stage::new(&target).unwrap();
+        let path = stage.path().to_owned();
+        stage.put("record", b"one").unwrap();
+        assert_eq!(
+            stage.put("record", b"two").unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
         assert_eq!(fs::read(path.join("record")).unwrap(), b"one");
         assert!(stage.put("../outside", b"bad").is_err());
         assert!(!base.join("outside").exists());
@@ -262,12 +399,12 @@ mod tests {
 
     #[test]
     fn moving_parent_and_rehousing_stage_does_not_transfer_authority() {
-        let root = tempfile::tempdir().unwrap();
-        let base = root.path().join("private");
+        let (_dir, root) = temp();
+        let base = root.join("private");
         private(&base);
         let target = base.join("snapshot");
         let stage = Stage::new(&target).unwrap();
-        let moved = root.path().join("moved");
+        let moved = root.join("moved");
         fs::rename(&base, &moved).unwrap();
         private(&base);
         let old = moved.join(stage.path().file_name().unwrap());
@@ -284,8 +421,8 @@ mod tests {
 
     #[test]
     fn replaced_leaf_and_untracked_entries_are_never_cleaned_recursively() {
-        let root = tempfile::tempdir().unwrap();
-        let base = root.path().join("private");
+        let (_dir, root) = temp();
+        let base = root.join("private");
         private(&base);
         let target = base.join("snapshot");
         let stage = Stage::new(&target).unwrap();

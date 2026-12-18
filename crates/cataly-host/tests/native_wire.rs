@@ -32,7 +32,7 @@ fn replay(role: &str, root: &Path, fixture: &str) {
     client.set_write_timeout(budget).unwrap();
     let mut host = Command::new(env!("CARGO_BIN_EXE_cataly-host"));
     host.env_clear().current_dir("/").args(["connect", role]);
-    if role == "recovery" {
+    if matches!(role, "engine" | "recovery") {
         host.arg(root);
     }
     let mut child = host
@@ -107,5 +107,15 @@ fn recovery_v2_native_client() {
         "recovery",
         &root,
         include_str!("fixtures/recovery-v2.jsonl"),
+    );
+}
+
+#[cfg(all(target_os = "macos", feature = "macos-probe"))]
+#[test]
+fn engine_v2_native_client() {
+    replay(
+        "engine",
+        Path::new("/usr/bin/false"),
+        include_str!("fixtures/engine-v2.jsonl"),
     );
 }

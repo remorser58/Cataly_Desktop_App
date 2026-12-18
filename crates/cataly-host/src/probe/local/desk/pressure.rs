@@ -1,8 +1,7 @@
 //! A pressure notification is a request to shed work, not evidence that
 //! the child stopped. Weak links cannot prolong any turn's reservation.
 use super::{Job, Phase, Reply, checks, memory};
-use cataly_core::pressure::{self, Pressure};
-use cataly_protocol::MemoryLevel;
+use cataly_core::pressure;
 use std::io;
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -143,22 +142,10 @@ impl Monitor {
     }
 
     pub fn snapshot(&self, starting: usize) -> Reply {
-        let available = memory::available().ok();
-        let level = match pressure::classify(available, starting) {
-            Pressure::Normal => MemoryLevel::Normal,
-            Pressure::Reclaim => MemoryLevel::Reclaim,
-            Pressure::Limited => MemoryLevel::Limited,
-            Pressure::Critical => MemoryLevel::Critical,
-            Pressure::Unknown => MemoryLevel::Unknown,
-        };
-        Reply::Memory {
-            available,
-            starting: starting as u32,
-            watching: self.watch.as_ref().is_some_and(memory::Watch::active),
-            level,
-            can_launch: pressure::allows(available, starting, true),
-            can_continue: pressure::allows(available, starting, false),
-        }
+        memory::snapshot(
+            starting,
+            self.watch.as_ref().is_some_and(memory::Watch::active),
+        )
     }
 }
 

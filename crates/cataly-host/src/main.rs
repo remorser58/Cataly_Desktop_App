@@ -2,30 +2,8 @@
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod ipc;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod probe;
-// Only the offline readers enter the Darwin binary. In particular this
-// module tree has no engine launcher, provider relay or project writer.
-#[cfg(target_os = "macos")]
-mod probe {
-    pub(super) mod hub;
-    mod receipt {
-        pub(super) mod storage;
-    }
-    pub(super) mod local {
-        mod apply_record;
-        mod check {
-            pub(super) mod journal;
-        }
-        pub(crate) mod history;
-        mod journal;
-        pub(crate) use apply_record::inspect_apply;
-        pub(crate) use check::journal::inspect as inspect_check;
-        pub(crate) use journal::{
-            inspect, inspect_records, record_detail, recover, recovery, review_source,
-        };
-    }
-}
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod project;
 mod rpc;
@@ -88,6 +66,14 @@ fn replay(mut input: impl BufRead, session: &str, request: &str) -> Snapshot {
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let mut mode = args.next();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if mode.as_deref() == Some("capabilities".as_ref()) {
+        return if args.next().is_none() {
+            ipc::capabilities::cli()
+        } else {
+            ExitCode::from(2)
+        };
+    }
     let connect = mode.as_deref() == Some("connect".as_ref());
     if connect {
         mode = args.next();
@@ -106,7 +92,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(action @ ("backup-records" | "verify-records" | "restore-records")) =
         mode.as_deref().and_then(|s| s.to_str())
     {
@@ -344,6 +330,17 @@ fn main() -> ExitCode {
             }
         };
     }
+    #[cfg(all(target_os = "macos", feature = "macos-probe"))]
+    if mode.as_deref() == Some("diagnostic-exec".as_ref()) {
+        if let (Some(engine), Some(session), None) = (
+            first.as_deref().map(std::path::Path::new),
+            second.as_deref().and_then(|s| s.to_str()),
+            args.next(),
+        ) {
+            let _ = probe::darwin::exec(engine, session);
+        }
+        return ExitCode::from(2);
+    }
     #[cfg(target_os = "linux")]
     if let Some(launcher @ ("session-exec" | "workspace-exec")) =
         mode.as_deref().and_then(|s| s.to_str())
@@ -369,6 +366,10 @@ fn main() -> ExitCode {
         let service = match (role, path, second.is_none()) {
             ("files", None, true) => Role::Files,
             ("recovery", Some(path), true) if connect && path.is_absolute() => Role::Recovery(path),
+            #[cfg(all(target_os = "macos", feature = "macos-probe"))]
+            ("engine", Some(path), true) if connect && path.is_absolute() => {
+                Role::Engine(path, None)
+            }
             #[cfg(target_os = "linux")]
             ("engine", Some(path), _)
                 if path.is_absolute()
@@ -389,6 +390,22 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         };
     }
+    #[cfg(all(target_os = "macos", feature = "macos-probe"))]
+    if mode.as_deref() == Some("probe".as_ref())
+        && second.is_none()
+        && let Some(engine) = first
+            .as_deref()
+            .map(std::path::Path::new)
+            .filter(|p| p.is_absolute())
+    {
+        return match probe::status(engine) {
+            Ok(()) => report_idle(),
+            Err(fault) => {
+                eprintln!("probe: {fault:?}");
+                ExitCode::from(2)
+            }
+        };
+    }
     #[cfg(target_os = "linux")]
     if let Some(live) = match mode.as_deref().and_then(|s| s.to_str()) {
         Some("probe") if receipt.is_none() => Some(probe::Mode::Status),
@@ -405,9 +422,7 @@ fn main() -> ExitCode {
         return match probe::run(engine, live) {
             Ok(()) => {
                 let report = match live {
-                    probe::Mode::Status => {
-                        "rpc-ui=verified session=ephemeral idle=true shutdown=confirmed"
-                    }
+                    probe::Mode::Status => return report_idle(),
                     probe::Mode::Cancel(_) => {
                         "rpc-ui=verified session=ephemeral abort=acknowledged outcome=Cancelled shutdown=confirmed"
                     }
@@ -436,7 +451,9 @@ fn main() -> ExitCode {
     }) else {
         eprintln!("usage: cataly-host replay <session-id> <bash-id> < capture.jsonl");
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        eprintln!("       cataly-host review|review-bundle /absolute/project file [file ...]");
+        eprintln!(
+            "       cataly-host capabilities\n       cataly-host review|review-bundle /absolute/project file [file ...]"
+        );
         #[cfg(target_os = "linux")]
         eprintln!(
             "       cataly-host check-copy /project /tool /private/receipt.check file ... -- [args ...]"
@@ -449,9 +466,11 @@ fn main() -> ExitCode {
         eprintln!(
             "       cataly-host review-local /absolute/sandlock /absolute/omp port model /absolute/project file [file ...]"
         );
+        #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
+        eprintln!("       cataly-host probe /absolute/path/to/omp");
         #[cfg(target_os = "linux")]
         eprintln!(
-            "       cataly-host probe /absolute/path/to/omp\n       cataly-host probe-cancel /absolute/path/to/omp [/private/new-receipt]\n       cataly-host inspect-cancel /private/receipt"
+            "       cataly-host probe-cancel /absolute/path/to/omp [/private/new-receipt]\n       cataly-host inspect-cancel /private/receipt"
         );
         return ExitCode::from(2);
     };
@@ -474,6 +493,20 @@ fn main() -> ExitCode {
     {
         ExitCode::from(2)
     } else if s.outcome == Outcome::Succeeded {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
+fn report_idle() -> ExitCode {
+    if writeln!(
+        io::stdout().lock(),
+        "rpc-ui=verified session=ephemeral idle=true shutdown=confirmed"
+    )
+    .is_ok()
+    {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

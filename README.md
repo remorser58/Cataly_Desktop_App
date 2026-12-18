@@ -52,10 +52,25 @@ Apple Silicon과 Intel 모두 **Mac에서 직접** 최신 안정 Rust와 Xcode C
 | `HostLaunch::Files` | 창별 폴더 탐색·UTF-8 페이지, 기준선·변경 비교·검토 자료 준비와 재검증, 보관한 검토와 대화의 분기·발췌·검색·원문 복사, 저장된 허브 상태 |
 | `HostLaunch::Recovery` | 영수증 목록과 상세 증거 조회. 원문·권한·작업은 복구하지 않음 |
 
-- `HostRole::supported_here()`로 대상 플랫폼에서 지원하는 역할을 구분하세요. Mac에서 `Engine`·`Sessions`·`Workspace`·`Local`·`LocalHistory`를 실행하면 `Unsupported`입니다. OMP 실행, 모델 전송, 도구 실행, 프로젝트 반영은 지원하지 않습니다. 검토 자료를 확인해도 파일이나 대화가 전송되지 않습니다.
+- `HostRole::supported_here()`로 현재 빌드가 지원하는 역할을 구분하세요. Mac 기본 빌드는 `Files`·`Recovery`만 지원합니다. `Sessions`·`Workspace`·`Local`·`LocalHistory`는 지원하지 않습니다. 검토 자료를 확인해도 파일이나 대화가 전송되지 않습니다.
 - 사용자가 선택한 실제 로컬 경로를 넘기세요. `/tmp`와 `/var`는 Mac에서 링크이므로 임시 폴더를 만들었다면 폴더의 `canonicalize()` 결과를 사용합니다. 프로젝트 안의 링크를 먼저 풀어서 우회하지 마세요. 파일명은 목록에서 받은 그대로 사용하고, 화면의 글자 수를 원문 바이트 위치로 사용하지 마세요.
 - 호스트는 프로젝트가 아닌 신뢰하는 설치 위치에서 실행하세요. 호스트 경로와 상위 폴더에 다른 쓰기 주체가 없고 실행 중 교체되지 않아야 합니다. Mac의 경로·소유자·권한 검사는 코드 서명, ACL 검증 또는 실행 파일 고정을 대신하지 않습니다. 개발용 연결이며 서명된 App Sandbox 배포본 검증은 별도입니다.
 - 공용 작업 폴더처럼 상위 경로에 그룹 쓰기 권한이 있으면 시작이 거절됩니다. Mac에서는 개인 홈 아래에서 `umask 022`로 빌드하세요. 별도의 빌드 위치가 필요하면 `export CARGO_TARGET_DIR="$(mktemp -d "$HOME/cataly-build.XXXXXXXX")"`로 새 폴더를 지정하고 예제의 호스트 경로도 `"$CARGO_TARGET_DIR/debug/cataly-host"`로 바꾸세요.
+
+#### Mac에서 OMP 연결만 진단하기 (선택)
+
+개발용 `macos-probe` 기능을 켜면 `HostLaunch::Engine { engine, receipt: None }`으로 `Request::Check`를 한 번 보낼 수 있습니다. Rust 클라이언트도 `cataly-protocol`의 같은 기능을 켜세요. 직접 연결한다면 `connect engine /절대/omp`로 실행합니다. [허용되지 않는 요청의 예](crates/cataly-host/tests/fixtures/engine-v2.jsonl)처럼 취소 실험·승인은 거절합니다.
+
+```sh
+./scripts/check-macos.sh --probe
+# 신뢰하는 실제 OMP를 직접 지정한 경우에만 추가 진단
+./scripts/check-macos.sh --probe /absolute/omp
+cargo run --frozen -p cataly-host --features macos-probe -- probe /absolute/omp
+```
+
+첫 명령은 로컬 테스트 프로그램으로 격리를 확인합니다. 실제 진단에는 링크가 아닌 신뢰하는 독립 실행 파일을 지정하세요. 빈 임시 작업 폴더에서 `get_state` 응답과 종료를 확인하며 프로젝트·계정·모델 요청을 사용하지 않습니다. `Checked`는 로그인·추론·도구 실행 가능 여부를 보증하지 않습니다.
+
+이 실험은 macOS에서 폐기 예정인 `/usr/bin/sandbox-exec`에 의존합니다. **실제 Mac에서 OMP 기동과 격리 동작은 아직 검증되지 않았습니다.** 제한을 적용하지 못하면 격리 없이 다시 실행하지 않습니다. 서명한 배포 앱의 App Sandbox 검증을 대체하지 않습니다.
 
 ### 새 화면에서 호스트 연결하기
 
@@ -90,6 +105,8 @@ fn open(host: &Path, project: String) -> io::Result<Reply> {
 - 기존 v2 클라이언트의 직접 실행 방식은 유지됩니다. 새 클라이언트는 호환되지 않는 호스트에 요청을 다시 보내지 않습니다. `Reply::Error`는 처리 결과이고, 통신 오류가 나면 그 연결은 끝납니다. 결과가 불명확한 작업은 영수증부터 확인하세요.
 
 #### Rust를 직접 호출하지 않는 네이티브 클라이언트
+
+연결 전에는 신뢰하는 호스트의 `cataly-host capabilities`를 실행해 이 빌드의 기능을 확인할 수 있습니다. 출력은 JSON 한 줄입니다. `schema`는 목록 형식(1), `protocol`은 IPC 버전(2)입니다. `roles`에서 `supported`가 참인 항목만 표시하세요. `argument`는 `connect` 뒤에 오는 역할 이름, `args`와 `optional`은 순서대로 넘길 필수·선택 인수, `wire`는 첫 프레임의 역할 이름입니다. `hints`와 `standby`는 보조 소켓 지원 여부입니다. 이 명령은 OMP를 실행하지 않습니다. 실제 연결 협상, OS 격리 확인, 사용자 승인을 대신하지 않습니다.
 
 Swift 등에서 직접 연결한다면 아래는 **읽기 전용 v2** 계약입니다. 앱이 신뢰하는 호스트와 `socketpair(AF_UNIX, SOCK_STREAM, 0, …)` 한 쌍을 사용합니다. 자식의 표준 입력에만 한쪽을 상속하고 부모에서는 그쪽을 닫으세요. 반대쪽 하나로 송수신합니다. 표준 출력·오류 파이프에 응답이 오지 않습니다. 실행 인수는 `connect files` 또는 `connect recovery /절대/기록폴더`입니다. 환경은 비우고 작업 폴더는 `/`로 설정합니다.
 
@@ -359,13 +376,13 @@ target/debug/cataly-host inspect-apply "$records/<세션 ID>.apply"
 - `pending`·`indeterminate`·`unknown`은 반영 여부를 단정할 수 없습니다. `candidate`는 해당 파일과 같은 폴더에 남아 있을 **수 있는** 임시 이름입니다. 교체 시점에 따라 이전 내용이나 새 내용일 수 있습니다. 먼저 원본과 후보를 별도 보관해 직접 대조하세요. 자동 복원하거나 다시 적용하지 마세요.
 - `busy`는 기록 중일 수 있으며 `record-missing`·`invalid`·`unavailable`은 결과의 증거가 아닙니다. 기록은 현재 파일 상태를 보증하지 않으며 같은 사용자가 변경할 수 있습니다.
 
-### 영수증 백업·검증·복원 (Linux)
+### 영수증 백업·검증·복원 (macOS · Linux)
 
 기록을 쓰는 앱과 검사를 먼저 종료하세요. 다음 명령은 OMP를 실행하거나 작업을 다시 보내지 않습니다. `records`는 기존 기록 폴더의 절대 경로입니다.
 
 ```sh
 host=target/debug/cataly-host
-vault=$(mktemp -d)
+vault=$(mktemp -d "$HOME/cataly-vault.XXXXXXXX")
 "$host" backup-records "$records" "$vault/backup"
 # 출력의 sha256= 뒤 64자리를 백업과 별도로 보관한 뒤 입력합니다.
 read -r fingerprint
@@ -377,6 +394,7 @@ read -r fingerprint
 - 영수증만 있는 경우 그대로 사용합니다. OMP 원문을 보관했다면 세 명령 모두에서 **명령 이름 바로 뒤에 `--with-history`**를 넣어야 합니다. 예: `"$host" backup-records --with-history "$records" "$vault/backup"`. 원문에는 코드와 대화가 포함될 수 있습니다. 백업은 암호화되지 않습니다.
 - 입력 폴더와 대상의 상위 폴더는 사용자 소유 `0700`, 파일은 단일 링크 `0600`이어야 합니다. 빈 폴더, 인식하지 못한 항목, 누락·변조된 원문, 사용 중인 기록은 거부합니다. 한도는 1,024개 항목, 합계 256 MiB입니다.
 - 백업과 복원은 원본 밖의 **새 폴더**에만 가능합니다. 기존 폴더는 덮어쓰지 않습니다. 중단되면 남은 폴더를 정상본으로 가정하지 마세요. 백업 시 별도 보관한 지문으로 검증해야 합니다. 지문은 서명이나 원본 출처의 증명이 아닙니다.
+- Mac에서 `reason=unsupported`가 나오면 기록 폴더에 Finder가 만든 `.DS_Store` 같은 다른 파일이 있는지 확인하세요. 알 수 없는 파일을 자동으로 제외하거나 삭제하지 않습니다. HFS+에서는 새 백업·복원 폴더 이름을 ASCII로 지정하세요.
 - `snapshot=verified`는 사본의 무결성만 뜻합니다. `unresolved`가 0이 아니면 미결 세션이 남아 있습니다. 복원해도 승인 권한은 되살아나지 않으며 프로젝트 파일 자체를 되돌리지 않습니다.
 
 ### 선택한 파일의 변경 비교
@@ -442,11 +460,17 @@ cargo run --locked -q -p cataly-host -- probe "$(command -v omp)"
 
 ### 여러 연결 유지 (Linux 백엔드)
 
-전용 비공개 연결에서 임시 OMP 세션을 최대 4개까지 유지할 수 있습니다. 각 세션은 별도 홈과 작업 폴더를 사용하며, 이 모드에서는 OMP가 별도 데몬 등 하위 프로세스를 시작하지 못합니다. 목록은 마지막으로 확인한 상태를 보여 주며 새로고침할 때만 OMP에 다시 묻습니다. 연결이 끊긴 세션은 자동으로 재시작하지 않습니다.
+`Sessions`와 `Workspace`의 세션 한도는 기본 4개입니다. 첫 작업 전에 `SetCapacity`로 1~32개를 지정할 수 있습니다. 동시에 시작하는 엔진은 최대 4개입니다. 대기 중 닫은 세션은 실행하지 않습니다. 대기는 최대 70초이며, 순서가 오면 메모리를 다시 확인하고 엔진마다 8초 안에 시작을 확인합니다. 각 세션은 별도 홈과 작업 폴더를 사용하고 하위 프로세스 생성은 차단합니다. 목록은 마지막으로 확인한 상태를 보여 주며 새로고침할 때만 OMP에 다시 묻습니다. 연결이 끊긴 세션은 자동으로 재시작하지 않습니다.
 
 변경 알림을 구독하면 목록을 주기적으로 조회할 필요가 없습니다. 여러 상태가 연달아 바뀌면 알림 하나로 합치고, 알림을 받으면 최신 목록을 다시 가져옵니다. 알림 수신이 느리거나 끊겨도 조회·새로고침·종료는 계속 사용할 수 있습니다.
 
-새 세션을 열 때만 Linux 가용 메모리와 확인 가능한 cgroup v2 한도를 대조합니다. 새 세션을 포함해 시작 중인 세션마다 256 MiB와 공통 여유분 64 MiB를 확보할 수 없거나 측정할 수 없으면 새 요청을 거절합니다. 기존 세션은 그대로 유지하며 자동 재시도하지 않습니다. 이는 시작 전 추정치로, 실제 메모리 사용량이나 운영체제의 강제 종료를 제한하지 않습니다.
+신뢰하는 OMP 실행 파일로 동시 기동·새로고침·종료·결과 확인을 검사하려면 아래 명령을 사용하세요. 모델에는 요청하지 않습니다. 메모리가 충분한 환경에서만 `CATALY_SESSION_COUNT`를 올리세요.
+
+```sh
+CATALY_OMP=/absolute/omp CATALY_SESSION_COUNT=2 cargo test --frozen --release -p cataly-host --test sessions -- --ignored --exact live_workspace_sessions --nocapture
+```
+
+`Memory`로 Linux 가용 메모리와 확인 가능한 cgroup v2 한도를 조회할 수 있습니다. `starting`은 대기 중인 세션과 첫 응답 확인 전에 닫히고 아직 정리되지 않은 세션도 포함합니다. 새 세션을 받을 때는 세션마다 256 MiB와 공통 여유분 64 MiB를 확보할 수 없거나 측정할 수 없으면 요청을 거절합니다. 기존 세션은 그대로 유지하며 자동 재시도하지 않습니다. 이는 시작 전 추정치로, 실제 메모리 사용량이나 운영체제의 강제 종료를 제한하지 않습니다.
 
 닫기를 여러 번 요청해도 종료 결과는 삭제되지 않습니다. 연결 유실 시 최초 오류와 정리 실패 여부를 따로 표시합니다. 확인한 결과가 현재 기록과 일치해야 목록에서 제거하고 자리를 반환합니다. 정리가 확인되지 않으면 제거와 새 세션 시작을 차단합니다.
 

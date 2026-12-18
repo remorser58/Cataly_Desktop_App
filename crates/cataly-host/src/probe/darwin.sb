@@ -1,0 +1,46 @@
+(version 1)
+; Opt-in macOS Engine Check diagnostic only; not App Sandbox enforcement.
+; Paths arrive as -D parameters and are never interpolated into this text.
+; Seatbelt matches resolved paths: callers pass canonical, link-free paths.
+; A later matching rule takes precedence, so the explicit denials come last.
+(deny default)
+
+; Exec only replaces the current image; fork and posix_spawn stay denied.
+(allow process-exec
+  (literal (param "HOST"))
+  (literal (param "ENGINE")))
+
+; Content reads are limited to both executables, the private home and the
+; read-only system runtime. Stat-only metadata is not confined.
+(allow file-read*
+  (literal (param "HOST"))
+  (literal (param "ENGINE"))
+  (subpath (param "HOME"))
+  (subpath "/System")
+  (subpath "/usr/lib")
+  (subpath "/usr/share")
+  (subpath "/private/var/db/dyld")
+  (subpath "/private/var/db/timezone")
+  (literal "/dev/null")
+  (literal "/dev/random")
+  (literal "/dev/urandom")
+  (literal "/dev/fd"))
+(allow file-read-metadata)
+(allow file-map-executable
+  (literal (param "HOST"))
+  (literal (param "ENGINE"))
+  (subpath "/System")
+  (subpath "/usr/lib"))
+(allow file-write* (subpath (param "HOME")))
+(allow file-write-data (literal "/dev/null"))
+
+(allow sysctl-read)
+(allow process-info* (target self))
+(allow signal (target self))
+; Anonymous AF_UNIX pairs for the engine's signal driver. Every IP socket,
+; bind, connect and service lookup is denied.
+(allow system-socket (socket-domain 1))
+
+(deny network*)
+(deny process-fork)
+(deny mach-lookup)

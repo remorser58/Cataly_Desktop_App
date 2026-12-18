@@ -4,12 +4,14 @@
 //! under one absolute deadline, and group signals are only sent
 //! while the host still owns an unreaped leader.
 
+#[cfg(target_os = "linux")]
 use std::io::ErrorKind;
 use std::process::Stdio;
 use std::time::Duration;
 
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal as OsSignal, kill_process_group};
+#[cfg(target_os = "linux")]
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
     SeccompRule,
@@ -18,7 +20,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::{Instant, timeout, timeout_at};
 
-use super::{Failure, Review};
+use super::Failure;
+#[cfg(target_os = "linux")]
+use super::Review;
 use crate::MAX_FRAME_BYTES;
 use crate::rpc::{self, Expected, Signal};
 
@@ -26,6 +30,7 @@ const CLEANUP_BUDGET: Duration = Duration::from_secs(1);
 
 // --offline still performs catalog and local provider discovery. Only the
 // launcher and the engine inherit this irreversible filter.
+#[cfg(target_os = "linux")]
 pub(super) fn restrict_sockets() -> Result<(), seccompiler::Error> {
     let nonlocal = SeccompCondition::new(
         0,
@@ -49,6 +54,7 @@ pub(super) fn restrict_sockets() -> Result<(), seccompiler::Error> {
 
 // OMP's Tokio signal driver requires an anonymous Unix socketpair. It
 // creates both ends internally; no inherited socket or service is needed.
+#[cfg(target_os = "linux")]
 pub(super) fn deny_new_sockets() -> Result<(), seccompiler::Error> {
     let nonlocal = SeccompCondition::new(
         0,
@@ -78,6 +84,7 @@ pub(super) fn deny_new_sockets() -> Result<(), seccompiler::Error> {
     seccompiler::apply_filter(&filter)
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn isolated_workspace_denies_local_sockets_too() {
     std::thread::spawn(|| {
@@ -109,6 +116,7 @@ fn isolated_workspace_denies_local_sockets_too() {
 // can outlive its leader and recreate an already removed temporary home.
 // clone3 passes a pointer, not inspectable flags: return ENOSYS so libc can
 // fall back to clone for pthread_create. Never apply to the command probe.
+#[cfg(target_os = "linux")]
 pub(super) fn threads_only() -> Result<(), seccompiler::Error> {
     let process = SeccompCondition::new(
         0,
@@ -134,6 +142,7 @@ pub(super) fn threads_only() -> Result<(), seccompiler::Error> {
     seccompiler::apply_filter(&filter)
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn read_only_worker_can_start_threads_but_not_a_daemon() {
     std::thread::spawn(|| {
@@ -148,6 +157,7 @@ fn read_only_worker_can_start_threads_but_not_a_daemon() {
     .unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn probe_filter_rejects_ip_sockets_without_restricting_the_caller() {
     use std::net::UdpSocket;
@@ -166,6 +176,7 @@ fn probe_filter_rejects_ip_sockets_without_restricting_the_caller() {
     UdpSocket::bind("127.0.0.1:0").unwrap();
 }
 
+#[cfg(target_os = "linux")]
 fn launch(mut command: Command) -> Result<Child, Failure> {
     let runtime = tokio::runtime::Handle::current();
     std::thread::Builder::new()
@@ -196,20 +207,31 @@ pub(super) async fn run(
     command: Command,
     session: &str,
     budget: Duration,
-    mut review: Option<&mut Review>,
+    #[cfg(target_os = "linux")] mut review: Option<&mut Review>,
 ) -> Result<(), Failure> {
     let deadline = Instant::now()
         .checked_add(budget)
         .ok_or(Failure::Deadline)?;
     let result = async {
+        #[cfg(target_os = "linux")]
         let mut child = launch(piped(command))?;
-        let result = supervise(&mut child, session, deadline, review.as_deref_mut()).await;
+        #[cfg(target_os = "macos")]
+        let mut child = piped(command).spawn().map_err(|_| Failure::Isolation)?;
+        let result = supervise(
+            &mut child,
+            session,
+            deadline,
+            #[cfg(target_os = "linux")]
+            review.as_deref_mut(),
+        )
+        .await;
         if result.is_err() {
             cleanup(&mut child).await?;
         }
         result
     }
     .await;
+    #[cfg(target_os = "linux")]
     if let Some(review) = review {
         review.check.disconnect();
         if result.is_ok() && review.check.snapshot().storage == cataly_core::Storage::Failed {
@@ -226,14 +248,24 @@ async fn supervise(
     child: &mut Child,
     session: &str,
     deadline: Instant,
-    review: Option<&mut Review>,
+    #[cfg(target_os = "linux")] review: Option<&mut Review>,
 ) -> Result<(), Failure> {
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return Err(Failure::Spawn);
     };
-    timeout_at(deadline, exchange(stdin, stdout, session, deadline, review))
-        .await
-        .map_err(|_| Failure::Deadline)??;
+    timeout_at(
+        deadline,
+        exchange(
+            stdin,
+            stdout,
+            session,
+            deadline,
+            #[cfg(target_os = "linux")]
+            review,
+        ),
+    )
+    .await
+    .map_err(|_| Failure::Deadline)??;
     wait_success(child, deadline).await
 }
 
@@ -254,11 +286,13 @@ async fn exchange(
     stdout: ChildStdout,
     session: &str,
     deadline: Instant,
-    mut review: Option<&mut Review>,
+    #[cfg(target_os = "linux")] mut review: Option<&mut Review>,
 ) -> Result<(), Failure> {
     let mut stdin = Some(stdin);
     let mut requested = false;
     let mut reader = BufReader::new(stdout);
+    #[cfg(target_os = "macos")]
+    expect_marker(&mut reader, super::darwin::CONFINED).await?;
     let mut line = Vec::new();
     let mut answered = false;
     loop {
@@ -274,6 +308,9 @@ async fn exchange(
                 Err(Failure::Protocol)
             };
         }
+        #[cfg(target_os = "macos")]
+        let expected = Expected::Probe("probe");
+        #[cfg(target_os = "linux")]
         let expected = if answered && review.is_some() {
             Expected::Cancellation
         } else {
@@ -288,12 +325,15 @@ async fn exchange(
                     .await
                     .map_err(|_| Failure::Io)?;
                 requested = true;
-                if review.is_none() {
-                    drop(stdin.take());
+                #[cfg(target_os = "linux")]
+                if review.is_some() {
+                    continue;
                 }
+                drop(stdin.take());
             }
             Ok(Signal::Session) if requested && !answered => {
                 answered = true;
+                #[cfg(target_os = "linux")]
                 if let Some(review) = review.as_deref_mut() {
                     let mut pipe = stdin.take().ok_or(Failure::Protocol)?;
                     if !review.begin(session) {
@@ -308,6 +348,7 @@ async fn exchange(
             }
             Ok(Signal::Ignore) if requested => {}
             Ok(Signal::StorageFailed) => {
+                #[cfg(target_os = "linux")]
                 if let Some(review) = review.as_deref_mut() {
                     review.check.storage_failed();
                     if review.check.started() {
@@ -318,6 +359,7 @@ async fn exchange(
                 }
                 return Err(Failure::Storage);
             }
+            #[cfg(target_os = "linux")]
             Ok(signal) if answered => {
                 let check = &mut review.as_deref_mut().ok_or(Failure::Protocol)?.check;
                 let accepted = match signal {
@@ -333,6 +375,24 @@ async fn exchange(
             _ => return Err(Failure::Protocol),
         }
     }
+}
+
+// Consume exactly the worker's confinement marker, retaining a coalesced RPC
+// frame in the same reader. The caller owns the absolute startup deadline.
+pub(super) async fn expect_marker(
+    reader: &mut BufReader<ChildStdout>,
+    mut expected: &[u8],
+) -> Result<(), Failure> {
+    while !expected.is_empty() {
+        let bytes = reader.fill_buf().await.map_err(|_| Failure::Isolation)?;
+        let n = bytes.len().min(expected.len());
+        if n == 0 || bytes[..n] != expected[..n] {
+            return Err(Failure::Isolation);
+        }
+        reader.consume(n);
+        expected = &expected[n..];
+    }
+    Ok(())
 }
 
 // read_until is cancellation safe: a control event may interrupt a partial

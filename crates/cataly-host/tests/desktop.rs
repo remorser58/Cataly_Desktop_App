@@ -36,7 +36,7 @@ fn discovery_reports_only_the_launched_role_and_never_grants_an_operation() {
         HostRole::Workspace,
         #[cfg(target_os = "linux")]
         HostRole::Sessions,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", feature = "macos-probe"))]
         HostRole::Engine,
     ] {
         let mut args = vec!["connect", role.argument()];

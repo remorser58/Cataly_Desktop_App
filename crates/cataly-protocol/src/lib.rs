@@ -13,6 +13,8 @@ mod evidence;
 pub use evidence::{ApplyResult, ApplyStep, RecordDetail, RecordEvidence};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod launch;
+#[cfg(all(target_os = "macos", feature = "macos-probe"))]
+pub use launch::trusted_executable;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use launch::{HostLaunch, SpawnedHost};
 mod hub;
@@ -37,9 +39,9 @@ pub const MAX_CHECK_INPUT: usize = 16 * 1024;
 pub const MAX_CHECK_MANIFEST: usize = 64 * 1024;
 // v2: a preview header is followed by a separately bounded raw UTF-8 page.
 // No duplicate escaped body, and never interpret a v1 response as a page.
-const VERSION: u16 = 2;
-const MAX_REQUEST: usize = 32 * 1024;
-const MAX_REPLY: usize = 192 * 1024;
+pub const VERSION: u16 = 2;
+pub const MAX_REQUEST: usize = 32 * 1024;
+pub const MAX_REPLY: usize = 192 * 1024;
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -609,6 +611,39 @@ pub struct SessionInfo {
     /// First failure, independent of whether cleanup could be confirmed.
     pub cause: Option<Fault>,
     pub cleanup_failed: bool,
+}
+
+impl SessionInfo {
+    fn valid(&self) -> bool {
+        if !check_session(&self.id) {
+            return false;
+        }
+        let clean = self.cause.is_none() && !self.cleanup_failed;
+        match self.phase {
+            SessionPhase::Opening => self.revision == 0 && clean,
+            SessionPhase::Ready | SessionPhase::Checking => self.revision != 0 && clean,
+            // Closing can interrupt startup before the first confirmation.
+            SessionPhase::Closing | SessionPhase::Closed => clean,
+            SessionPhase::Lost => match self.cause {
+                Some(Fault::Cleanup) => self.cleanup_failed,
+                Some(Fault::MemoryUnknown | Fault::MemoryPressure) => {
+                    self.revision == 0 && !self.cleanup_failed
+                }
+                // Cleanup failure preserves any earlier owner fault.
+                Some(
+                    Fault::Missing
+                    | Fault::Unavailable
+                    | Fault::Isolation
+                    | Fault::Deadline
+                    | Fault::Protocol
+                    | Fault::Storage
+                    | Fault::Exited
+                    | Fault::Denied,
+                ) => true,
+                _ => false,
+            },
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -1707,6 +1742,14 @@ fn valid_listing(request: &Request, root: &str, dir: &str, entries: &[Entry]) ->
             .all(|e| !e.name.contains('/') && valid_edit_path(&e.name))
 }
 
+fn valid_sessions(items: &[SessionInfo]) -> bool {
+    items.len() <= MAX_JOBS
+        && items
+            .iter()
+            .enumerate()
+            .all(|(i, item)| item.valid() && items[..i].iter().all(|earlier| earlier.id != item.id))
+}
+
 /// `id` is the caller's next request ID. A request too large to frame fails
 /// with `InvalidInput` before any byte is written, so `id` stays unused and
 /// the stream stays in sync; every other error leaves the stream unusable.
@@ -1728,9 +1771,9 @@ fn call_framed(
     frame: &[u8],
 ) -> io::Result<Reply> {
     stream.write_all(frame)?;
-    let request = match request {
-        Request::InWindow { request, .. } => *request,
-        request => request,
+    let (request, in_window) = match request {
+        Request::InWindow { request, .. } => (*request, true),
+        request => (request, false),
     };
     let mut reply = recv(stream, id, MAX_REPLY)?;
     match (&request, &mut reply) {
@@ -1970,8 +2013,29 @@ fn call_framed(
             && *conversations <= *jobs
             && *reserved <= *body_limit
             && *control != 0 => {}
+        (Request::OpenSession, Reply::Session(info))
+            if !in_window && info.phase == SessionPhase::Opening && info.valid() => {}
         (Request::Sessions | Request::WatchSessions, Reply::Sessions(items))
-            if items.len() <= MAX_JOBS => {}
+            if !in_window && valid_sessions(items) => {}
+        (Request::RefreshSession { id: expected }, Reply::Session(info))
+            if !in_window
+                && *expected == info.id
+                && info.phase == SessionPhase::Checking
+                && info.valid() => {}
+        (Request::CloseSession { id: expected }, Reply::Session(info))
+            if !in_window
+                && *expected == info.id
+                && matches!(
+                    info.phase,
+                    SessionPhase::Closing | SessionPhase::Closed | SessionPhase::Lost
+                )
+                && info.valid() => {}
+        (Request::AcknowledgeSession(seen), Reply::Acknowledged { id: actual })
+            if !in_window
+                && seen.id == *actual
+                && matches!(seen.phase, SessionPhase::Closed | SessionPhase::Lost)
+                && !seen.cleanup_failed
+                && seen.valid() => {}
         (Request::Recovery, Reply::Recovery(rows))
             if rows.len() <= 1024 && rows.iter().all(RecoveryRecord::valid) => {}
         (Request::RecordDetail { session, kind }, Reply::RecordDetail(detail))
@@ -2039,7 +2103,6 @@ fn call_framed(
         | (Request::ReleaseReview { .. }, Reply::Released)
         | (Request::VerifyReview { .. }, Reply::Verified)
         | (Request::Check, Reply::Checked)
-        | (Request::OpenSession, Reply::Session(_))
         | (Request::PrepareCancel, Reply::Confirm { .. })
         | (Request::Decide { .. }, Reply::Cancelled | Reply::Incomplete { .. }) => {}
         (
@@ -2210,9 +2273,6 @@ fn call_framed(
             }
             *text = String::from_utf8(bytes).map_err(|_| ErrorKind::InvalidData)?;
         }
-        (Request::RefreshSession { id } | Request::CloseSession { id }, Reply::Session(info))
-            if *id == info.id => {}
-        (Request::AcknowledgeSession(seen), Reply::Acknowledged { id }) if seen.id == *id => {}
         (
             Request::Preview { .. }
             | Request::Page { .. }
@@ -2297,6 +2357,9 @@ pub fn respond(out: &mut impl Write, id: u64, reply: Reply) -> io::Result<()> {
         _ => Ok(()),
     }
 }
+
+#[cfg(all(test, unix))]
+mod session_replies_tests;
 
 #[cfg(test)]
 mod tests {

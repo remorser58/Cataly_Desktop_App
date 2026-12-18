@@ -15,11 +15,27 @@ pub enum Pressure {
     Unknown,
 }
 
-fn effective(available: Option<u64>, starting: usize) -> Option<u64> {
-    let reserve = u64::try_from(starting)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(PER_STARTING);
-    available.map(|a| a.saturating_sub(reserve))
+/// One memory sample after reserving headroom for outstanding starts.
+pub struct Sample(Option<u64>);
+
+impl Sample {
+    pub fn new(available: Option<u64>, starting: usize) -> Self {
+        Self(available.map(|available| {
+            let reserve = u64::try_from(starting)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(PER_STARTING);
+            available.saturating_sub(reserve)
+        }))
+    }
+
+    pub fn level(&self) -> Pressure {
+        self.0.map_or(Pressure::Unknown, level)
+    }
+
+    pub fn allows(&self, new_worker: bool) -> bool {
+        let minimum = if new_worker { LIMITED } else { CONTINUE_MIN };
+        self.0.is_some_and(|headroom| headroom >= minimum)
+    }
 }
 
 fn level(e: u64) -> Pressure {
@@ -35,19 +51,12 @@ fn level(e: u64) -> Pressure {
 }
 
 pub fn classify(available: Option<u64>, starting: usize) -> Pressure {
-    effective(available, starting).map_or(Pressure::Unknown, level)
+    Sample::new(available, starting).level()
 }
 
 /// Single admission gate. Unknown fails closed; Limited admits only continuations/large allocations with >= 64+16 MiB.
 pub fn allows(available: Option<u64>, starting: usize, new_worker: bool) -> bool {
-    let Some(e) = effective(available, starting) else {
-        return false;
-    };
-    match level(e) {
-        Pressure::Normal | Pressure::Reclaim => true,
-        Pressure::Limited => !new_worker && e >= CONTINUE_MIN,
-        Pressure::Critical | Pressure::Unknown => false,
-    }
+    Sample::new(available, starting).allows(new_worker)
 }
 
 #[cfg(test)]

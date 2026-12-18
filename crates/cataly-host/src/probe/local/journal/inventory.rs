@@ -111,7 +111,6 @@ fn inventory(dir: &Path) -> io::Result<(Vec<RecoveryRecord>, usize)> {
     Ok((records, scanned))
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn snapshot(
     dir: &Path,
     with_history: bool,
@@ -161,8 +160,11 @@ fn scan(
             let name = std::str::from_utf8(raw).map_err(|_| ErrorKind::InvalidData)?;
             histories.push(name.to_owned());
             continue;
-        } else {
+        } else if raw.ends_with(b".jsonl") {
             return Err(ErrorKind::InvalidData.into());
+        } else {
+            // Never silently discard extra files such as Finder metadata.
+            return Err(ErrorKind::Unsupported.into());
         };
         let name = entry
             .file_name()
@@ -276,7 +278,6 @@ pub(crate) fn record_detail(
     })
 }
 
-#[cfg(target_os = "linux")]
 pub(in crate::probe::local) fn unresolved(records: &[RecoveryRecord]) -> Vec<&str> {
     let mut ids: Vec<_> = records
         .iter()

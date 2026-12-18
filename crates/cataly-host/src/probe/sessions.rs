@@ -2,7 +2,7 @@
 //! pipes and waits only on its own child; never call wait(-1) in this role.
 
 pub(super) mod changes;
-use super::{Failure, PROBE_BUDGET, prepare, private_home, session_id, supervise};
+use super::{Failure, PROBE_BUDGET, prepare_diagnostic, private_home, session_id, supervise};
 use crate::rpc::{self, Expected, Signal};
 use cataly_core::session::{Phase, Session};
 use cataly_protocol::{Fault, Reply, Request, SessionInfo, SessionPhase};
@@ -16,7 +16,7 @@ use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Child;
 use tokio::runtime::Runtime;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
@@ -58,7 +58,7 @@ impl Control {
             cleanup_failed: end.cleanup_failed,
             revision: state.revision(),
             phase: match state.phase() {
-                Phase::Opening => SessionPhase::Opening,
+                Phase::Queued | Phase::Opening => SessionPhase::Opening,
                 Phase::Ready => SessionPhase::Ready,
                 Phase::Checking => SessionPhase::Checking,
                 Phase::Closing => SessionPhase::Closing,
@@ -164,6 +164,7 @@ pub(crate) fn serve(
     let mut views =
         workspace.then(|| crate::ipc::windows::Windows::new(cataly_protocol::HostRole::Workspace));
     let mut limit = CAPACITY;
+    let starts = Arc::new(Semaphore::new(CAPACITY));
     let changes = Arc::new(Changes::new(hints));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -227,7 +228,9 @@ pub(crate) fn serve(
                 slot.join(&runtime);
             }
         }
-        dispatch(&runtime, engine, &mut slots, &changes, request, workspace)
+        dispatch(
+            &runtime, engine, &mut slots, &changes, &starts, request, workspace,
+        )
     });
     // Signal all owners before waiting on any of them, even for malformed IPC.
     for slot in &slots {
@@ -252,18 +255,19 @@ fn admit(slots: &[Slot], measure: impl FnOnce() -> io::Result<u64>) -> Result<()
     if slots.len() >= cataly_protocol::MAX_JOBS {
         return Err(Fault::Capacity);
     }
-    let mut starting = 0;
-    // Snapshot outstanding starts *before* sampling. A confirmation during
-    // the read can only make the estimate more conservative. No lock spans I/O.
-    for slot in slots {
-        if slot.end.cleanup_failed {
-            return Err(Fault::Cleanup);
-        }
-        if slot.owner.is_some() && slot.control.lock().revision() == 0 {
-            starting += 1;
-        }
+    if slots.iter().any(|slot| slot.end.cleanup_failed) {
+        return Err(Fault::Cleanup);
     }
-    reserve(starting, true, measure)
+    reserve(starting(slots), true, measure)
+}
+
+// Count queued and closing starts until confirmation or reap. Sample OS
+// memory afterwards so a concurrent confirmation can only over-reserve.
+fn starting(slots: &[Slot]) -> usize {
+    slots
+        .iter()
+        .filter(|slot| slot.owner.is_some() && slot.control.lock().revision() == 0)
+        .count()
 }
 
 pub(super) fn reserve(
@@ -314,6 +318,7 @@ fn dispatch(
     engine: &Path,
     slots: &mut Vec<Slot>,
     changes: &Arc<Changes>,
+    starts: &Arc<Semaphore>,
     request: Request,
     workspace: bool,
 ) -> Result<Reply, Fault> {
@@ -324,6 +329,7 @@ fn dispatch(
             .ok_or(Fault::UnknownSession)
     };
     let (id, closing) = match request {
+        Request::Memory => return Ok(super::memory::snapshot(starting(slots), false)),
         Request::Sessions | Request::WatchSessions => {
             return Ok(Reply::Sessions(slots.iter().map(Slot::snapshot).collect()));
         }
@@ -367,6 +373,8 @@ fn dispatch(
                 engine.to_owned(),
                 Completion(control.clone()),
                 workspace,
+                starts.clone(),
+                Instant::now(),
             ));
             slots.push(Slot {
                 control,
@@ -429,22 +437,49 @@ pub(crate) fn exec(engine: &Path, session: &str, workspace: bool) {
         if workspace && io::stdout().lock().write_all(CONFINED).is_err() {
             return;
         }
-        let _ = prepare(
-            engine,
-            &home,
-            session,
-            rpc::MODEL,
-            super::Profile::Ephemeral,
-        )
-        .into_std()
-        .exec();
+        let _ = prepare_diagnostic(engine, &home, session).into_std().exec();
     }
 }
 
-async fn run(engine: PathBuf, owner: Completion, workspace: bool) -> End {
+async fn run(
+    engine: PathBuf,
+    owner: Completion,
+    workspace: bool,
+    starts: Arc<Semaphore>,
+    admitted: Instant,
+) -> End {
+    // FIFO queue time is not engine startup time. A full registry can have
+    // seven preceding waves of four. Only status probes queue here, never
+    // an approval or a prompt. Close remains immediate even at saturation.
+    let (permit, recheck) = match starts.try_acquire() {
+        Ok(permit) => (permit, None),
+        Err(_) => {
+            let waves = (cataly_protocol::MAX_JOBS - 1) / CAPACITY;
+            let until = admitted + (PROBE_BUDGET + CLOSE_BUDGET) * waves as u32;
+            let permit = tokio::select! {
+                biased;
+                _ = owner.0.wake.notified() => return End::default(),
+                _ = sleep_until(until) => return Failure::Deadline.into(),
+                permit = starts.acquire() => permit.expect("startup semaphore is never closed"),
+            };
+            (permit, Some(CAPACITY - starts.available_permits() - 1))
+        }
+    };
+    let mut permit = Some(permit);
     let deadline = Instant::now() + PROBE_BUDGET;
     let setup = owner.0.clone();
     let started = tokio::task::spawn_blocking(move || {
+        if setup.lock().phase() == Phase::Closing {
+            return Ok(None);
+        }
+        // The earlier sample predates the wait. Recheck before creating
+        // a private home, off the async worker and outside the state lock.
+        if let Some(others) = recheck {
+            reserve(others, true, super::memory::available).map_err(|cause| End {
+                cause: Some(cause),
+                cleanup_failed: false,
+            })?;
+        }
         let home = private_home()?;
         let mut command = tokio::process::Command::new("/proc/self/exe");
         command
@@ -457,18 +492,35 @@ async fn run(engine: PathBuf, owner: Completion, workspace: bool) -> End {
             })
             .arg(engine)
             .arg(&setup.id);
-        let child = supervise::piped(command)
-            .spawn()
-            .map_err(|_| Failure::Spawn)?;
-        Ok::<_, Failure>((home, child))
+        // A close may have arrived during filesystem setup. Commit the
+        // launch only here, never hold the control lock over spawn.
+        if !setup.lock().start() {
+            home.close().map_err(|_| Failure::Cleanup)?;
+            return Ok(None);
+        }
+        let child = if Instant::now() >= deadline {
+            Err(Failure::Deadline)
+        } else {
+            supervise::piped(command)
+                .spawn()
+                .map_err(|_| Failure::Spawn)
+        };
+        match child {
+            Ok(child) => Ok(Some((home, child))),
+            Err(cause) => {
+                home.close().map_err(|_| Failure::Cleanup)?;
+                Err(End::from(cause))
+            }
+        }
     })
     .await
-    .unwrap_or(Err(Failure::Cleanup));
+    .unwrap_or_else(|_| Err(Failure::Cleanup.into()));
     let (home, mut child) = match started {
-        Ok(pair) => pair,
-        Err(error) => return error.into(),
+        Ok(Some(pair)) => pair,
+        Ok(None) => return End::default(),
+        Err(error) => return error,
     };
-    let result = drive(&mut child, &owner.0, deadline, workspace).await;
+    let result = drive(&mut child, &owner.0, deadline, workspace, &mut permit).await;
     let cleanup = async {
         if result.is_err() {
             supervise::cleanup(&mut child).await?;
@@ -487,19 +539,14 @@ async fn drive(
     control: &Control,
     startup: Instant,
     workspace: bool,
+    permit: &mut Option<SemaphorePermit<'_>>,
 ) -> Result<(), Failure> {
     let mut input = child.stdin.take();
     let mut reader = BufReader::new(child.stdout.take().ok_or(Failure::Spawn)?);
     if workspace {
-        use tokio::io::AsyncReadExt;
-        let mut marker = [0; CONFINED.len()];
-        timeout_at(startup, reader.read_exact(&mut marker))
+        timeout_at(startup, supervise::expect_marker(&mut reader, CONFINED))
             .await
-            .map_err(|_| Failure::Deadline)?
-            .map_err(|_| Failure::Isolation)?;
-        if marker != CONFINED {
-            return Err(Failure::Isolation);
-        }
+            .map_err(|_| Failure::Deadline)??;
     }
     let mut line = Vec::new();
     let mut ready = false;
@@ -564,6 +611,7 @@ async fn drive(
                     }
                     deadline = None;
                     drop(state);
+                    drop(permit.take());
                     control.changes.changed();
                 }
             }
@@ -571,6 +619,11 @@ async fn drive(
             Ok(Signal::StorageFailed) => return Err(Failure::Storage),
             _ => return Err(Failure::Protocol),
         }
-        line.clear();
+        // A near-limit startup frame must not pin a MiB per idle session.
+        if line.capacity() > cataly_protocol::TURN_PAGE && pending.is_empty() {
+            line = Vec::new();
+        } else {
+            line.clear();
+        }
     }
 }

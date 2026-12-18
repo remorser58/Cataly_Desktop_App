@@ -130,9 +130,12 @@ fn executable(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Check a trusted local installation's path, not its signature or ACLs.
+/// The installation must remain protected from replacement through exec.
 #[cfg(target_os = "macos")]
-fn executable(path: &Path, uid: u32) -> io::Result<&Path> {
+pub fn trusted_executable(path: &Path) -> io::Result<&Path> {
     use std::path::{Component, PathBuf};
+    let uid = rustix::process::geteuid().as_raw();
 
     // Darwin executes a pathname. Check each prefix before descending; never
     // canonicalize through a link chosen by a different account.
@@ -197,6 +200,16 @@ impl HostLaunch<'_> {
             Self::Local { .. } => HostRole::Local,
         };
         role.check_platform()?;
+        #[cfg(target_os = "macos")]
+        if matches!(
+            self,
+            Self::Engine {
+                receipt: Some(_),
+                ..
+            }
+        ) {
+            return Err(ErrorKind::Unsupported.into());
+        }
 
         #[cfg(target_os = "linux")]
         let binary = executable(host)?;
@@ -204,7 +217,7 @@ impl HostLaunch<'_> {
         let mut command = Command::new(format!("/proc/self/fd/{}", binary.as_raw_fd()));
 
         #[cfg(target_os = "macos")]
-        let mut command = Command::new(executable(host, rustix::process::geteuid().as_raw())?);
+        let mut command = Command::new(trusted_executable(host)?);
         let (socket, peer) = UnixStream::pair()?;
 
         command.args(["connect", role.argument()]);

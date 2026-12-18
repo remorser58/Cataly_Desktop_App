@@ -1,13 +1,10 @@
 //! Minimal crash evidence, never a conversation store or a replay queue.
 mod inventory;
-#[cfg(target_os = "linux")]
 pub(crate) mod snapshot;
-#[cfg(target_os = "linux")]
 mod writer;
 #[cfg(target_os = "linux")]
 pub(in crate::probe::local) use inventory::{MAX_SCAN, startup, unresolved};
 pub(crate) use inventory::{inspect_records, record_detail, recovery};
-#[cfg(target_os = "linux")]
 pub(super) use writer::Writer;
 
 #[cfg(target_os = "linux")]

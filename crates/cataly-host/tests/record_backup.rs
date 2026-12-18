@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::fs::{self, File, Permissions};
 use std::io::ErrorKind;
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::json;
-use tempfile::{TempDir, tempdir};
+use tempfile::TempDir;
 
 const NAME: &str = "custom.check";
 const SESSION: &str = "11111111-1111-4111-8111-111111111111";
@@ -24,8 +24,12 @@ fn write_receipt(path: &Path, contents: &str) {
     fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
 }
 
+// Records are named by the spelling the kernel reports. Darwin's temporary
+// directory is reached through the /var alias, which the host refuses.
 fn fixture() -> (TempDir, PathBuf, String) {
-    let parent = tempdir().unwrap();
+    let parent = tempfile::Builder::new()
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
     fs::set_permissions(parent.path(), Permissions::from_mode(0o700)).unwrap();
     let src = parent.path().join("receipts");
     fs::create_dir(&src).unwrap();
@@ -162,6 +166,46 @@ fn verify_and_restore_reject_changed_evidence_and_malformed_digests() {
 }
 
 #[test]
+fn aliased_spellings_never_reach_or_nest_inside_the_records() {
+    let (parent, src, _) = fixture();
+    let new = parent.path().join("snapshot");
+    // Missing on a case-sensitive volume; a non-canonical spelling of the
+    // records on a case-insensitive one. Neither may be read or written.
+    let alias = parent.path().join("RECEIPTS");
+    assert!(
+        !run("backup-records", &alias, None, Some(&new))
+            .status
+            .success()
+    );
+    assert_absent(&new);
+    let nested = alias.join("snapshot");
+    assert!(
+        !run("backup-records", &src, None, Some(&nested))
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_dir(&src).unwrap().count(), 1);
+
+    let existing = parent.path().join("existing");
+    fs::create_dir(&existing).unwrap();
+    let folded = parent.path().join("EXISTING");
+    if folded.symlink_metadata().is_ok() {
+        let out = run("backup-records", &src, None, Some(&folded));
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("reason=exists"), "{stderr}");
+        assert_eq!(fs::read_dir(&existing).unwrap().count(), 0);
+    }
+    assert_absent(&new);
+    let mut entries: Vec<_> = fs::read_dir(parent.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["existing", "receipts"]);
+}
+
+#[test]
 fn backup_rejects_busy_linked_and_damaged_sources_without_partial_targets() {
     let (parent, src, _) = fixture();
     let new = parent.path().join("snapshot");
@@ -178,6 +222,15 @@ fn backup_rejects_busy_linked_and_damaged_sources_without_partial_targets() {
     writer.try_lock().unwrap();
     reject();
     drop(writer);
+
+    let metadata = src.join(".DS_Store");
+    fs::write(&metadata, b"not a record").unwrap();
+    let out = run("backup-records", &src, None, Some(&new));
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("reason=unsupported"));
+    assert_absent(&new);
+    assert_eq!(fs::read(&metadata).unwrap(), b"not a record");
+    fs::remove_file(metadata).unwrap();
 
     let entry = src.join(NAME);
     let outside = parent.path().join("outside.check");

@@ -1,5 +1,6 @@
 //! Each private socket is bound to a single role before reading any request.
 
+pub(super) mod capabilities;
 pub(crate) mod windows;
 use crate::{probe, project::Project};
 use cataly_protocol::{self as wire, Fault, HostRole, Reply, Request};
@@ -11,7 +12,7 @@ use std::time::Duration;
 
 pub(super) enum Role<'a> {
     Files,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "macos-probe"))]
     Engine(&'a Path, Option<&'a Path>),
     #[cfg(target_os = "linux")]
     Sessions(&'a Path),
@@ -58,7 +59,7 @@ pub(super) fn serve(role: Role<'_>, connect: bool) -> io::Result<()> {
                 _ => Err(Fault::Denied),
             })
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", feature = "macos-probe"))]
         Role::Engine(engine, receipt) => {
             open(HostRole::Engine, false, false)?;
             let mut channel = channel;
