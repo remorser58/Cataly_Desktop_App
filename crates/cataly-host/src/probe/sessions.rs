@@ -161,7 +161,8 @@ pub(crate) fn serve(
     hints: Option<UnixStream>,
     workspace: bool,
 ) -> io::Result<()> {
-    let mut views = crate::ipc::windows::Windows::default();
+    let mut views =
+        workspace.then(|| crate::ipc::windows::Windows::new(cataly_protocol::HostRole::Workspace));
     let mut limit = CAPACITY;
     let changes = Arc::new(Changes::new(hints));
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -181,7 +182,7 @@ pub(crate) fn serve(
         }
         // The project never crosses the worker boundary. Opening or comparing
         // files cannot spawn an engine, and worker loss cannot discard a review.
-        if workspace
+        if let Some(views) = views.as_mut()
             && matches!(
                 request,
                 Request::OpenWindow

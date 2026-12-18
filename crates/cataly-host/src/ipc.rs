@@ -117,7 +117,7 @@ pub(super) fn serve(role: Role<'_>, connect: bool) -> io::Result<()> {
         }
         Role::Files => {
             open(HostRole::Files, false, false)?;
-            let mut views = windows::Windows::default();
+            let mut views = windows::Windows::new(HostRole::Files);
             serve_requests(&channel, |request, id| {
                 views.dispatch(request, id, |current, _, request| match request {
                     // Not part of the shared project operations: a model host

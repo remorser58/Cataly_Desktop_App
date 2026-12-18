@@ -253,6 +253,15 @@ pub enum Request {
     RecoverReview {
         path: String,
     },
+    /// Explicitly open the whole verified conversation, including approved
+    /// inputs. Files only. The receipt determines the tip; no leaf override.
+    OpenReviewTranscript {
+        path: String,
+    },
+    /// Same receipt checks, but expose gaps instead of requiring all text.
+    OpenReviewExcerpts {
+        path: String,
+    },
     ReadTurn {
         session: String,
         version: u64,
@@ -1400,8 +1409,25 @@ fn valid_tips(first: u32, total: u32, entries: &[BranchTip]) -> bool {
         })
 }
 
-fn valid_selection(request: &Request, id: u64, leaf: &str, digest: &[u8; 32]) -> bool {
+fn valid_selection(
+    request: &Request,
+    id: u64,
+    session: &str,
+    leaf: &str,
+    digest: &[u8; 32],
+) -> bool {
     match request {
+        Request::OpenReviewTranscript { path } | Request::OpenReviewExcerpts { path } => {
+            // A resumed receipt has a new filename but keeps the original
+            // OMP session ID. Neither identifier can replace the other.
+            check_session(session)
+                && path.starts_with('/')
+                && path
+                    .rsplit('/')
+                    .next()
+                    .and_then(|name| name.strip_suffix(".review"))
+                    .is_some_and(check_session)
+        }
         Request::OpenTranscript { leaf: selected, .. }
         | Request::OpenExcerpts { leaf: selected, .. } => {
             selected.as_deref().is_none_or(|l| l == leaf)
@@ -1731,7 +1757,9 @@ fn call_framed(
             && valid_transcript_session(session)
             && valid_tips(*first, *total, entries) => {}
         (
-            Request::OpenTranscript { .. } | Request::OpenBranch { .. },
+            Request::OpenTranscript { .. }
+            | Request::OpenBranch { .. }
+            | Request::OpenReviewTranscript { .. },
             Reply::Transcript {
                 document,
                 session,
@@ -1745,9 +1773,13 @@ fn call_framed(
             && valid_entry_id(leaf)
             && (1..=MAX_BLOCKS).contains(blocks)
             && (u64::from(*blocks)..=MAX_DOCUMENT).contains(bytes)
-            && valid_selection(&request, id, leaf, digest) => {}
+            && (!matches!(request, Request::OpenReviewTranscript { .. })
+                || blocks.is_multiple_of(2))
+            && valid_selection(&request, id, session, leaf, digest) => {}
         (
-            Request::OpenExcerpts { .. } | Request::OpenBranchExcerpts { .. },
+            Request::OpenExcerpts { .. }
+            | Request::OpenBranchExcerpts { .. }
+            | Request::OpenReviewExcerpts { .. },
             Reply::Excerpts {
                 document,
                 session,
@@ -1762,7 +1794,7 @@ fn call_framed(
             && id != 0
             && valid_transcript_session(session)
             && valid_entry_id(leaf)
-            && valid_selection(&request, id, leaf, digest)
+            && valid_selection(&request, id, session, leaf, digest)
             && valid_coverage(*coverage, *pieces, *gaps, *bytes) => {}
         (
             Request::Pieces {
@@ -2969,6 +3001,38 @@ mod tests {
                 source: TextSource::Transcript { document: 2 },
                 query,
             }
+        }
+
+        #[test]
+        fn continued_receipt_opens_only_its_requested_projection() {
+            let path = "/records/11111111-1111-4111-8111-111111111111.review";
+            let original = "22222222-2222-4222-8222-222222222222";
+            let open = || Request::OpenReviewTranscript { path: path.into() };
+            let reply = |session: &str, document, blocks| Reply::Transcript {
+                document,
+                session: session.into(),
+                leaf: "0000000a".into(),
+                digest: [5; 32],
+                bytes: 120,
+                blocks,
+            };
+            assert!(matches!(
+                exchange(open(), reply(original, 7, 4)),
+                Ok(Reply::Transcript { .. })
+            ));
+            rejects(exchange(open(), reply(original, 6, 4)));
+            rejects(exchange(open(), reply(original, 7, 3)));
+            rejects(exchange(open(), reply("unrelated", 7, 4)));
+            rejects(exchange(
+                Request::OpenReviewExcerpts { path: path.into() },
+                reply(original, 7, 4),
+            ));
+            rejects(exchange(
+                Request::OpenReviewTranscript {
+                    path: "/records/unbound.jsonl".into(),
+                },
+                reply(original, 7, 4),
+            ));
         }
 
         #[test]

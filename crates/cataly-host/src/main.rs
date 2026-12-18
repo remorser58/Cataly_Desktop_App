@@ -21,7 +21,9 @@ mod probe {
         mod journal;
         pub(crate) use apply_record::inspect_apply;
         pub(crate) use check::journal::inspect as inspect_check;
-        pub(crate) use journal::{inspect, inspect_records, record_detail, recover, recovery};
+        pub(crate) use journal::{
+            inspect, inspect_records, record_detail, recover, recovery, review_source,
+        };
     }
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -147,8 +149,9 @@ fn main() -> ExitCode {
         };
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Some(action @ ("transcript" | "branches" | "excerpts")) =
-        mode.as_deref().and_then(|s| s.to_str())
+    if let Some(
+        action @ ("transcript" | "branches" | "excerpts" | "review-transcript" | "review-excerpts"),
+    ) = mode.as_deref().and_then(|s| s.to_str())
     {
         let Some(path) = first.and_then(|p| p.into_string().ok()) else {
             return ExitCode::from(2);
@@ -165,6 +168,12 @@ fn main() -> ExitCode {
         }
         let request = match action {
             "branches" if leaf.is_none() => cataly_protocol::Request::ListBranches { path },
+            "review-transcript" if leaf.is_none() => {
+                cataly_protocol::Request::OpenReviewTranscript { path }
+            }
+            "review-excerpts" if leaf.is_none() => {
+                cataly_protocol::Request::OpenReviewExcerpts { path }
+            }
             "transcript" => cataly_protocol::Request::OpenTranscript { path, leaf },
             "excerpts" => cataly_protocol::Request::OpenExcerpts { path, leaf },
             _ => return ExitCode::from(2),
@@ -434,7 +443,7 @@ fn main() -> ExitCode {
         );
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         eprintln!(
-            "       cataly-host transcript|branches|excerpts /private/session.jsonl [leaf]\n       cataly-host inspect-records /private/records\n       cataly-host inspect-review|read-review /private/session.review\n       cataly-host inspect-apply /private/session.apply\n       cataly-host inspect-check /private/receipt"
+            "       cataly-host transcript|branches|excerpts /private/session.jsonl [leaf]\n       cataly-host review-transcript|review-excerpts /private/session.review\n       cataly-host inspect-records /private/records\n       cataly-host inspect-review|read-review /private/session.review\n       cataly-host inspect-apply /private/session.apply\n       cataly-host inspect-check /private/receipt"
         );
         #[cfg(target_os = "linux")]
         eprintln!(

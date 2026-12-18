@@ -165,7 +165,7 @@ pub(crate) fn inspect(open: Request) -> std::io::Result<()> {
         writeln!(out)?;
         out.flush()
     }
-    let mut views = Windows::<()>::default();
+    let mut views = Windows::<()>::new(wire::HostRole::Files);
     let mut out = io::stdout().lock();
     let head = views
         .dispatch(open, 1, |_, _, _| Err(Fault::Denied))
@@ -398,15 +398,15 @@ impl<T> View<T> {
     }
 }
 
-pub(crate) struct Windows<T>(Vec<View<T>>);
-
-impl<T: Default> Default for Windows<T> {
-    fn default() -> Self {
-        Self(vec![View::default()])
-    }
-}
+// Bind the role before unwrapping InWindow. Snapshot requests are handled
+// here, before the role-specific action closure has a chance to deny them.
+pub(crate) struct Windows<T>(Vec<View<T>>, wire::HostRole);
 
 impl<T: Default> Windows<T> {
+    pub(crate) fn new(role: wire::HostRole) -> Self {
+        Self(vec![View::default()], role)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn len(&self) -> usize {
         self.0.len()
@@ -483,7 +483,9 @@ impl<T: Default> Windows<T> {
             .ok_or(Fault::Changed)?;
         let excerpts = matches!(
             request,
-            Request::OpenExcerpts { .. } | Request::OpenBranchExcerpts { .. }
+            Request::OpenExcerpts { .. }
+                | Request::OpenBranchExcerpts { .. }
+                | Request::OpenReviewExcerpts { .. }
         );
         match request {
             Request::ListBranches { path } => {
@@ -532,6 +534,15 @@ impl<T: Default> Windows<T> {
                 if source.digest() != digest {
                     return Err(Fault::Changed);
                 }
+                self.pin(pos, id, source, excerpts)
+            }
+            Request::OpenReviewTranscript { path } | Request::OpenReviewExcerpts { path } => {
+                if self.1 != wire::HostRole::Files {
+                    return Err(Fault::Denied);
+                }
+                // Revalidate even when another window has already pinned the
+                // same transcript. Only replace this pin after every check.
+                let source = crate::probe::local::review_source(Path::new(&path))?;
                 self.pin(pos, id, source, excerpts)
             }
             Request::OpenTranscript { path, leaf } | Request::OpenExcerpts { path, leaf } => self
@@ -700,7 +711,7 @@ mod tests {
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in("/tmp")
             .unwrap();
-        let mut views = Windows::default();
+        let mut views = Windows::new(wire::HostRole::Files);
         call(&mut views, 1, 0, Request::OpenWindow).unwrap();
         (dir, views)
     }

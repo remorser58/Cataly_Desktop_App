@@ -883,7 +883,11 @@ fn live_native_resume_extends_only_verified_copies() {
     let version = live.approve(&offer, Response::new(0, "첫 답"), 1);
     forget(&mut live.client, &offer.session, version);
     idle(&mut live.client, &live.host);
-    let mut source = offer.session;
+    let mut reader = cataly_protocol::HostLaunch::Files
+        .spawn(Path::new(env!("CARGO_BIN_EXE_cataly-host")))
+        .unwrap();
+    let mut expected = String::from("첫 질문첫 답");
+    let mut source = offer.session.clone();
     for step in 1..=2 {
         let old = live.records.path().join(format!("{source}.jsonl"));
         let prior = fs::read(&old).unwrap();
@@ -920,10 +924,31 @@ fn live_native_resume_extends_only_verified_copies() {
         source = next.session;
         let new = live.records.path().join(format!("{source}.jsonl"));
         assert!(fs::read(&new).unwrap().starts_with(&prior));
+        let path = new.with_extension("review").to_str().unwrap().to_owned();
         assert!(
-            matches!(call(&mut live.client,Request::RecoverReview{path:new.with_extension("review").to_str().unwrap().into()}),Reply::Preview{text,..} if text=="다음 답")
+            matches!(call(&mut live.client, Request::RecoverReview {path: path.clone()}), Reply::Preview{text,..} if text=="다음 답")
         );
+        let Reply::Transcript {
+            document,
+            session,
+            blocks,
+            ..
+        } = call(
+            &mut reader.connection,
+            Request::OpenReviewTranscript { path },
+        )
+        else {
+            panic!("missing verified transcript")
+        };
+        assert_eq!(session, offer.session);
+        assert_eq!(blocks, 2 * (step as u32 + 1));
+        expected.push_str(&format!("다음 질문 {step}다음 답"));
+        assert!(matches!(call(&mut reader.connection, Request::Text {
+            source: TextSource::Transcript { document },
+            query: TextQuery::Page { from: 0 },
+        }), Reply::Preview { text, .. } if text == expected));
     }
+    assert!(reader.shutdown().unwrap().success());
     live.finish(6);
 }
 

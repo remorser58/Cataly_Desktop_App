@@ -337,16 +337,31 @@ pub(super) fn check_archive(path: &Path, digest: [u8; 32]) -> Result<(), Fault> 
 }
 
 pub(crate) fn recover(path: &Path) -> Result<String, Fault> {
+    verified(path).map(|(_, _, answer)| answer)
+}
+
+/// Read-only review of the full conversation a selected receipt certifies.
+/// The transcript parser receives the exact bytes hashed here, never a reread.
+pub(crate) fn review_source(path: &Path) -> Result<history::Source<'static>, Fault> {
+    let (bytes, digest, _) = verified(path)?;
+    Ok(history::Source::receipted(bytes, digest))
+}
+
+// Read the private archive once. Its digest is the receipt's, checked once
+// against these bytes together with every ancestor receipt and prefix.
+fn verified(path: &Path) -> Result<(Vec<u8>, [u8; 32], String), Fault> {
     let archive = archived(path)?;
     let session = path
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or(Fault::Denied)?;
-    let history = storage::read(&path.with_extension("jsonl"), super::history::MAX_TOTAL)
+    let digest = archive.turn.digest;
+    let history = storage::read(&path.with_extension("jsonl"), history::MAX_TOTAL)
         .map_err(|_| Fault::Storage)?;
-    verified_history(&history, session, archive, |id| {
+    let answer = verified_history(&history, session, archive, |id| {
         archived(&path.with_file_name(format!("{id}.review")))
-    })
+    })?;
+    Ok((history, digest, answer))
 }
 
 fn verified_history(
@@ -579,10 +594,42 @@ mod tests {
             let prior = records.join(format!("{parent}.jsonl"));
             assert_eq!(fs::read_to_string(prior).unwrap(), original);
             original.push_str(&appended);
-            assert_eq!(recover(&records.join(format!("{next}.review"))).unwrap(), a);
+            let receipt = records.join(format!("{next}.review"));
+            assert_eq!(recover(&receipt).unwrap(), a);
+            // Reopening shows the whole certified conversation under the
+            // original engine id, not only the latest receipt's answer.
+            let full = review_source(&receipt).unwrap().parse().unwrap();
+            assert_eq!(full.identity.session, FIRST);
+            assert_eq!(full.identity.digest, review_digest(original.as_bytes()));
+            assert!(review_source(&receipt).unwrap().matches(&full.identity));
+            let texts: Vec<_> = full.blocks.iter().map(|b| (b.user, &*b.text)).collect();
+            assert_eq!(texts.len(), 2 * (index + 1));
+            assert_eq!(texts[..2], [(true, "q"), (false, "a")]);
+            assert_eq!(texts[2 * index..], [(true, q), (false, a)]);
             inventory::snapshot(records, true, |_, _| Ok(())).unwrap();
             parent = next;
         }
+
+        // A descendant receipt rewritten for a foreign archive still fails:
+        // its earliest pair no longer ends at the root receipt's digest.
+        let leaf = records.join(format!("{THIRD}.jsonl"));
+        let receipt = leaf.with_extension("review");
+        let (archive, journal) = (fs::read(&leaf).unwrap(), fs::read(&receipt).unwrap());
+        let forged = original.replacen(r#""text":"a""#, r#""text":"foreign""#, 1);
+        assert_ne!(forged, original);
+        let (head, end) = std::str::from_utf8(&journal)
+            .unwrap()
+            .split_once('\n')
+            .unwrap();
+        let mut end: serde_json::Value = serde_json::from_str(end.trim_end()).unwrap();
+        end["history"] = json!(review_digest(forged.as_bytes()));
+        fs::write(&leaf, &forged).unwrap();
+        fs::write(&receipt, format!("{head}\n{end}\n")).unwrap();
+        assert_eq!(recover(&receipt), Err(Fault::Changed));
+        assert_eq!(review_source(&receipt).err(), Some(Fault::Changed));
+        fs::write(&leaf, archive).unwrap();
+        fs::write(&receipt, journal).unwrap();
+        assert!(review_source(&receipt).unwrap().parse().is_ok());
 
         // Even an internally consistent changed ancestor is not the receipt
         // to which the descendant committed.
@@ -591,12 +638,46 @@ mod tests {
             .unwrap()
             .replace("\"revision\":1", "\"revision\":9");
         fs::write(root, altered).unwrap();
-        assert_eq!(
-            recover(&records.join(format!("{THIRD}.review"))),
-            Err(Fault::Changed)
-        );
+        assert_eq!(recover(&receipt), Err(Fault::Changed));
+        assert_eq!(review_source(&receipt).err(), Some(Fault::Changed));
         assert!(Continuation::load(records, THIRD, 11434, MODEL).is_err());
         assert!(inventory::snapshot(records, true, |_, _| Ok(())).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_review_transcripts_never_hide_gaps_that_recovery_accepts() {
+        use cataly_protocol::{Coverage, PieceKind};
+        let truncated = "a\n\n[Session persistence truncated large content]";
+        let thinking: String = turn(0, "q", "a")
+            .lines()
+            .map(|line| {
+                let mut row: serde_json::Value = serde_json::from_str(line).unwrap();
+                if row["message"]["role"] == "assistant" {
+                    row["message"]["content"] =
+                        json!([{"type":"thinking","text":"secret"},{"type":"text","text":"a"}]);
+                }
+                format!("{row}\n")
+            })
+            .collect();
+        for (bytes, answer, gap) in [
+            (thinking, "a", PieceKind::Thinking),
+            (turn(0, "q", truncated), truncated, PieceKind::Truncated),
+        ] {
+            let (dir, _) = seed(&bytes);
+            let receipt = dir.path().join(format!("{FIRST}.review"));
+            assert_eq!(recover(&receipt).unwrap(), answer);
+            assert_eq!(
+                review_source(&receipt).unwrap().parse().err(),
+                Some(Fault::Unsupported)
+            );
+            let excerpts = review_source(&receipt).unwrap().excerpts().unwrap();
+            assert_eq!(excerpts.identity.session, FIRST);
+            assert_eq!(excerpts.identity.digest, review_digest(bytes.as_bytes()));
+            assert_eq!((excerpts.coverage, excerpts.gaps), (Coverage::Partial, 1));
+            assert!(!excerpts.pieces.iter().any(|piece| piece.text == "secret"));
+            assert!(excerpts.pieces.iter().any(|piece| piece.kind == gap));
+        }
     }
 
     #[cfg(target_os = "linux")]

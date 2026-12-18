@@ -421,7 +421,12 @@ pub(crate) fn serve(
             .map_err(|e| *e)
     };
     let mut slots: Vec<Slot> = Vec::new();
-    let mut views = Windows::<View>::default();
+    let role = if target.archive.is_some() {
+        wire::HostRole::LocalHistory
+    } else {
+        wire::HostRole::Local
+    };
+    let mut views = Windows::<View>::new(role);
     let mut chats = chat::Chats::default();
     let mut checks = checks::Checks::default();
     let mut capacity = wire::TURN_LIMIT;
@@ -515,7 +520,7 @@ pub(crate) fn serve(
                 }
             }
             Request::ResumeTurns if restored && id == 1 => {
-                views = Windows::default();
+                views = Windows::new(role);
                 chats.stop(None);
             }
             Request::Revoke => {

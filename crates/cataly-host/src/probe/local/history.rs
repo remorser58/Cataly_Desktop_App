@@ -61,6 +61,16 @@ impl<'a> Source<'a> {
         })
     }
 
+    /// Adopts archive bytes whose digest a review receipt already verified.
+    /// Always the latest unique tip; receipts never select an interior leaf.
+    pub(super) fn receipted(bytes: Vec<u8>, digest: [u8; 32]) -> Self {
+        Self {
+            bytes,
+            digest,
+            leaf: None,
+        }
+    }
+
     pub(crate) fn digest(&self) -> [u8; 32] {
         self.digest
     }
