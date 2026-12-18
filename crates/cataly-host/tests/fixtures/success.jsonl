@@ -1,0 +1,5 @@
+{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2],"maxFrameBytes":1048576,"maxReassembledFrameBytes":67108864,"supportsBashExcludeFromContext":true}
+{"type":"available_commands_update","commands":[]}
+{"id":"state","type":"response","command":"get_state","success":true,"data":{"sessionId":"sid","isSettled":true}}
+{"id":"during","type":"response","command":"get_state","success":true,"data":{"sessionId":"sid","isSettled":true}}
+{"id":"job","type":"response","command":"bash","success":true,"data":{"exitCode":0,"cancelled":false,"workingDir":"/project","output":"한글","truncated":false,"totalLines":1,"totalBytes":6,"outputLines":1,"outputBytes":6}}
