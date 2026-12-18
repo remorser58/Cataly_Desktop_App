@@ -524,6 +524,48 @@ fn launch(sandlock: &Path, omp: &Path, role: HostRole) -> Live {
     }
 }
 
+fn native_selection(client: &mut Connection, session: &str, version: u64, raw: &str) {
+    let read = |source| Request::Text {
+        source,
+        query: TextQuery::Utf16Range {
+            offset: 0,
+            bytes: raw.len() as u32,
+            location: 0,
+            length: raw.encode_utf16().count() as u32,
+        },
+    };
+    assert!(matches!(
+        client
+            .call(read(TextSource::Turn {
+                session: session.into(),
+                version
+            }))
+            .unwrap(),
+        Reply::Error(Fault::Unsupported)
+    ));
+    let pin_turn = || Request::PinTurn {
+        session: session.into(),
+        version,
+        partial_copy: false,
+    };
+    let Reply::TurnPin { pin, bytes, .. } = call(client, pin_turn()) else {
+        panic!("missing pin")
+    };
+    let source = || TextSource::TurnPin { pin, bytes };
+    let Reply::TextRange { from, to } = call(client, read(source())) else {
+        panic!("missing pinned range")
+    };
+    assert!(matches!(
+        call(client, Request::Text { source: source(), query: TextQuery::Copy { from, to } }),
+        Reply::Preview { text, .. } if text == raw
+    ));
+    assert!(matches!(call(client, pin_turn()), Reply::TurnPin { .. }));
+    assert!(matches!(
+        client.call(read(source())).unwrap(),
+        Reply::Error(Fault::Changed)
+    ));
+}
+
 fn run_host(sandlock: &Path, omp: &Path, first: usize, count: usize, answers: &[Response<'_>]) {
     let Live {
         records,
@@ -573,6 +615,9 @@ fn run_host(sandlock: &Path, omp: &Path, first: usize, count: usize, answers: &[
                 response,
                 1,
             );
+            if cycle == first && response.step == 1 {
+                native_selection(&mut client, &session, version, response.text);
+            }
             forget(&mut client, &session, version);
             no_post(&listener);
             conversation = Some(id);

@@ -179,6 +179,15 @@ pub enum Request {
     List {
         dir: String,
     },
+    /// Start with null, then pass the preceding page's token in the same window.
+    DirectoryPage {
+        dir: String,
+        #[serde(deserialize_with = "Option::deserialize")]
+        cursor: Option<u64>,
+    },
+    CloseDirectory {
+        cursor: u64,
+    },
     Preview {
         path: String,
     },
@@ -421,6 +430,11 @@ pub enum Reply {
     TextMatch {
         range: Option<(u64, u64)>,
     },
+    /// Original UTF-8 byte coordinates, with an exclusive end. No body follows.
+    TextRange {
+        from: u64,
+        to: u64,
+    },
     Blocks {
         entries: Vec<TextBlock>,
     },
@@ -495,6 +509,16 @@ pub enum Reply {
         dir: String,
         entries: Vec<Entry>,
         partial: bool,
+    },
+    /// Sorted within this page only. `skipped` is sticky across the stream;
+    /// only `next: null` ends it, even when an entire page was skipped.
+    DirectoryPage {
+        root: String,
+        dir: String,
+        entries: Vec<Entry>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        next: Option<u64>,
+        skipped: bool,
     },
     Preview {
         path: String,
@@ -708,6 +732,14 @@ pub enum TextQuery {
     Copy {
         from: u64,
         to: u64,
+    },
+    /// Resolve a native selection on an unmodified UTF-8 page, not rendered text.
+    /// `offset` and `bytes` delimit that page; the other two fields count UTF-16 units.
+    Utf16Range {
+        offset: u64,
+        bytes: u32,
+        location: u32,
+        length: u32,
     },
     Find {
         from: u64,
@@ -1738,7 +1770,7 @@ fn valid_listing(request: &Request, root: &str, dir: &str, entries: &[Entry]) ->
             Request::Open { path } => {
                 dir.is_empty() && (path == root || path.strip_suffix('/') == Some(root))
             }
-            Request::List { dir: expected } => {
+            Request::List { dir: expected } | Request::DirectoryPage { dir: expected, .. } => {
                 dir == expected && (dir.is_empty() || valid_edit_path(dir))
             }
             _ => false,
@@ -1894,6 +1926,37 @@ fn call_framed(
             },
             Reply::Located { index, block },
         ) if valid_block(*index, block) && (block.start..block.end).contains(at) => {}
+        (
+            Request::Text {
+                source,
+                query:
+                    TextQuery::Utf16Range {
+                        offset,
+                        bytes,
+                        location,
+                        length,
+                    },
+            },
+            Reply::TextRange { from, to },
+        ) if match source {
+            TextSource::Transcript { document } => (1..id).contains(document),
+            TextSource::Piece { .. } | TextSource::TurnPin { .. } => true,
+            TextSource::Turn { .. } => false,
+        } && text_limit(source, id).is_some_and(|limit| {
+            // Each UTF-16 unit accounts for 1..=3 UTF-8 bytes. Check both
+            // spans independently, including zero-length insertion points.
+            let fits = |start: u64, end: u64, units: u32| {
+                let units = u64::from(units);
+                end.checked_sub(start)
+                    .is_some_and(|n| (units..=3 * units).contains(&n))
+            };
+            *bytes as usize <= TURN_PAGE
+                && offset
+                    .checked_add(u64::from(*bytes))
+                    .is_some_and(|end| end <= limit && *to <= end)
+                && fits(*offset, *from, *location)
+                && fits(*from, *to, *length)
+        }) => {}
         (Request::Text { source, query }, Reply::TextMatch { range })
             if text_limit(source, id).is_some_and(|limit| valid_match(limit, query, *range)) => {}
         (
@@ -2101,11 +2164,29 @@ fn call_framed(
             },
         ) if conversation == actual => {}
         (
-            request,
+            request @ (Request::Open { .. } | Request::List { .. }),
             Reply::Listing {
                 root, dir, entries, ..
             },
         ) if valid_listing(request, root, dir, entries) => {}
+        (
+            request @ Request::DirectoryPage { cursor, .. },
+            Reply::DirectoryPage {
+                root,
+                dir,
+                entries,
+                next,
+                skipped,
+            },
+        ) if id != 0
+            && cursor.is_none_or(|token| (1..id).contains(&token))
+            && next.is_none_or(|token| token == id && (*skipped || !entries.is_empty()))
+            && valid_listing(request, root, dir, entries)
+            && entries.windows(2).all(|pair| {
+                let (a, b) = (&pair[0], &pair[1]);
+                (a.directory && !b.directory) || (a.directory == b.directory && a.name < b.name)
+            }) => {}
+        (Request::CloseDirectory { cursor }, Reply::Released) if (1..id).contains(cursor) => {}
         (_, Reply::Error(_))
         | (Request::ReleaseReview { .. }, Reply::Released)
         | (Request::VerifyReview { .. }, Reply::Verified)
@@ -2434,6 +2515,73 @@ mod tests {
     #[cfg(unix)]
     fn rejects(result: io::Result<Reply>) {
         assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_pages_require_explicit_continuation_and_the_requested_directory() {
+        let read = |cursor| Request::DirectoryPage {
+            dir: "src".into(),
+            cursor,
+        };
+        let reply = |dir: &str, names: &[&str], next, skipped| Reply::DirectoryPage {
+            root: "/workspace".into(),
+            dir: dir.into(),
+            entries: names
+                .iter()
+                .map(|name| Entry {
+                    name: (*name).into(),
+                    directory: false,
+                })
+                .collect(),
+            next,
+            skipped,
+        };
+        assert!(matches!(
+            exchange(read(None), reply("src", &[], Some(7), true)),
+            Ok(Reply::DirectoryPage { next: Some(7), .. })
+        ));
+        assert!(matches!(
+            exchange(read(Some(3)), reply("src", &["a", "b"], None, false)),
+            Ok(Reply::DirectoryPage { next: None, .. })
+        ));
+        for bad in [
+            reply("other", &["a"], None, false),
+            reply("src", &["b", "a"], None, false),
+            reply("src", &["a", "a"], None, false),
+            reply("src", &["../a"], None, false),
+            reply("src", &[], Some(7), false),
+            reply("src", &["a"], Some(3), false),
+            Reply::Listing {
+                root: "/workspace".into(),
+                dir: "src".into(),
+                entries: vec![],
+                partial: false,
+            },
+        ] {
+            rejects(exchange(read(Some(3)), bad));
+        }
+        for cursor in [0, 7, u64::MAX] {
+            rejects(exchange(
+                read(Some(cursor)),
+                reply("src", &["a"], None, false),
+            ));
+            rejects(exchange(
+                Request::CloseDirectory { cursor },
+                Reply::Released,
+            ));
+        }
+        rejects(exchange(
+            Request::List { dir: "src".into() },
+            reply("src", &[], None, false),
+        ));
+        assert!(serde_json::from_str::<Request>(r#"{"DirectoryPage":{"dir":"src"}}"#).is_err());
+        assert!(
+            serde_json::from_str::<Reply>(
+                r#"{"DirectoryPage":{"root":"/workspace","dir":"src","entries":[],"skipped":true}}"#
+            )
+            .is_err()
+        );
     }
 
     #[cfg(unix)]
@@ -3070,6 +3218,55 @@ mod tests {
             Request::Text {
                 source: TextSource::Transcript { document: 2 },
                 query,
+            }
+        }
+
+        #[test]
+        fn native_ranges_bind_both_endpoints_to_a_bounded_immutable_page() {
+            let query = || TextQuery::Utf16Range {
+                offset: 10,
+                bytes: 7,
+                location: 1,
+                length: 2,
+            };
+            let range = || Reply::TextRange { from: 13, to: 17 };
+            assert!(matches!(
+                exchange(text(query()), range()),
+                Ok(Reply::TextRange { .. })
+            ));
+            for (from, to) in [(9, 13), (10, 14), (14, 16), (13, 12), (13, 13), (13, 18)] {
+                rejects(exchange(text(query()), Reply::TextRange { from, to }));
+            }
+            for source in [
+                TextSource::Transcript { document: 7 },
+                TextSource::Piece {
+                    document: 2,
+                    index: MAX_BLOCKS,
+                },
+                TextSource::Turn {
+                    session: "session".into(),
+                    version: 1,
+                },
+                TextSource::TurnPin { pin: 3, bytes: 16 },
+            ] {
+                rejects(exchange(
+                    Request::Text {
+                        source,
+                        query: query(),
+                    },
+                    range(),
+                ));
+            }
+            for (offset, bytes) in [(10, TURN_PAGE as u32 + 1), (u64::MAX, 7)] {
+                rejects(exchange(
+                    text(TextQuery::Utf16Range {
+                        offset,
+                        bytes,
+                        location: 1,
+                        length: 2,
+                    }),
+                    range(),
+                ));
             }
         }
 

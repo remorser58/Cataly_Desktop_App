@@ -70,6 +70,8 @@ cargo run --frozen -p cataly-host --features macos-probe -- probe /absolute/omp
 
 첫 명령은 로컬 테스트 프로그램으로 격리를 확인합니다. 실제 진단에는 링크가 아닌 신뢰하는 독립 실행 파일을 지정하세요. 빈 임시 작업 폴더에서 `get_state` 응답과 종료를 확인하며 프로젝트·계정·모델 요청을 사용하지 않습니다. `Checked`는 로그인·추론·도구 실행 가능 여부를 보증하지 않습니다.
 
+단발 CLI `probe`가 실패하면 `probe: Protocol stage=ready`처럼 실패한 단계를 표시합니다. `prepare`는 실행 경로와 임시 환경 준비, `confinement`는 격리 기동과 확인, `ready`는 시작 신호, `state`는 `get_state` 요청과 응답, `shutdown`은 남은 출력과 종료 확인입니다. 정리 여부가 불명확하면 `cleanup`이 우선합니다. 엔진 출력·경로는 표시하지 않고 자동으로 다시 실행하지 않습니다. IPC `Check`의 오류 형식은 그대로입니다.
+
 `macos-probe`는 `connect sessions /절대/omp`와 `connect workspace /절대/omp`도 추가합니다. **실제 Mac에서 OMP 기동과 격리 동작은 아직 검증되지 않았습니다.** 각 세션은 별도 임시 홈과 격리된 프로세스를 사용합니다. `Workspace`에서는 호스트가 파일을 읽고 비교할 수 있지만 엔진에 프로젝트 경로나 본문을 전달하지 않습니다. [보조 소켓 없는 연결 예제](crates/cataly-host/tests/fixtures/workspace-v2.jsonl)를 참고하세요.
 
 1. `OpenSession`이 반환한 ID를 저장합니다. `Opening`은 접수이며, 같은 ID가 `Ready`로 바뀌어야 기동이 확인됩니다. `HostLaunch`는 알림 전용 소켓을 제공합니다. Swift에서 직접 연결하려면 제어 소켓과 다른 익명 스트림 소켓 쌍을 만들고 호스트 쪽 끝을 표준 출력으로 전달하세요. 호스트의 제어 소켓은 블로킹 모드여야 합니다.
@@ -152,6 +154,16 @@ Swift 등에서 직접 연결한다면 아래는 **읽기 전용 v2** 계약입�
 - 부분 읽기·쓰기를 처리하고 길이는 할당 전에 검사하세요. `body.Error`는 작업 결과입니다. 응답 형식·ID·대상 불일치, 기한 초과, 중간 단절은 연결을 폐기하고 요청을 반복하지 않습니다. 전체 타입은 `crates/cataly-protocol/src/lib.rs`의 `Request`와 `Reply`가 기준입니다.
 
 실제 호스트와 대조하는 표본: [파일·보조 창](crates/cataly-host/tests/fixtures/files-v2.jsonl), [영수증·상세 조회](crates/cataly-host/tests/fixtures/recovery-v2.jsonl), [대화 스크롤](crates/cataly-host/tests/fixtures/viewport-v2.jsonl). `send`와 `receive`는 각각 요청과 응답 JSON 객체, `utf8`은 뒤따르는 별도 원문입니다. `$ROOT`는 임시 프로젝트 또는 대화 파일의 절대 경로로 바꾸세요. 각 값의 **인코딩된 바이트 수**를 헤더에 넣습니다. JSONL의 바깥 키와 줄바꿈은 보내지 않습니다. `cargo test --frozen -p cataly-host --test native_wire`로 표본을 검사합니다.
+
+`DirectoryPage`·`CloseDirectory`·`Utf16Range`는 이 버전의 호스트와 함께 사용하세요. 기존 `capabilities` 출력이나 IPC v2 번호만으로는 구버전과 구분할 수 없습니다. 앱과 같은 소스 버전에서 빌드한 호스트를 함께 배포하고, 실행 중인 연결에 시험 요청을 보내지 마세요. 구버전 호스트는 모르는 요청을 받으면 연결을 닫습니다.
+
+#### 큰 폴더 이어 읽기
+
+`Open`·`List`는 기존처럼 최대 256개까지만 보여 줍니다. `partial: true`인 목록 전체를 탐색하려면 기존 행에 덧붙이지 말고 `{"DirectoryPage":{"dir":"","cursor":null}}`로 첫 페이지부터 다시 표시하세요. `dir`은 선택한 프로젝트 기준 상대 경로이며 빈 문자열은 루트입니다.
+
+- 같은 창과 `dir`에서 `next`를 다음 `cursor`로 한 번만 사용합니다. 빈 페이지도 `next`가 있으면 이어 읽을 수 있습니다. **`next: null`만 스트림의 끝**입니다. `skipped: true`는 지금까지 링크·지원하지 않는 이름이나 파일을 건너뛰었다는 뜻입니다.
+- 페이지마다 최대 256개를 폴더 우선, 이름순으로 돌려줍니다. 전체 정렬이나 특정 시점의 스냅샷을 보장하지 않습니다. 변경을 감지해 `Changed`가 오면 그 목록을 폐기하고 사용자가 새로 고칠 때 처음부터 읽으세요.
+- 중간에 멈출 때는 `{"CloseDirectory":{"cursor":9}}`처럼 마지막 `next`를 보내세요. 창마다 한 스트림만 유지하며, 새 탐색·`List`·프로젝트 교체·창 닫기도 이전 스트림을 해제합니다. 파일 미리보기·검토 기준선은 이어 읽는 중에도 유지됩니다.
 
 ### 기존 Cataly 허브의 상태만 확인하기 (macOS · Linux)
 
@@ -299,7 +311,18 @@ target/debug/cataly-host transcript "$records/<세션 ID>.jsonl" 00000003
 - `at`은 문서 끝보다 작은 바이트 위치입니다. 문자 중간에 떨어지면 해당 UTF-8 문자의 시작으로 돌아갑니다. 다음 요청은 `offset + 받은 원문 바이트 수`에서 시작하고 `total`에 도달하면 중지합니다.
 - 마지막 구간부터 보려면 `before`에 전체 바이트 수를 넣습니다. 그다음에는 직전 응답의 `offset`을 사용하고 0에서 멈춥니다. `before`는 끝을 포함하지 않으며 문자 중간이면 거절합니다.
 - `first`는 첫 메시지의 0부터 시작하는 번호입니다. 각 `blocks` 항목은 **전체 메시지의 문서 좌표**이므로 표시할 때만 수신 구간과 교집합을 구하세요. `cursor`는 요청 ID이지 다음 바이트 위치가 아닙니다.
-- AppKit의 `NSRange`는 화면에 받은 문자열의 UTF-16 좌표입니다. 원문에서 양 끝을 UTF-8 바이트 위치로 변환한 뒤 각각 `offset`을 더해 `Copy`를 요청하세요. 구간 경계가 줄바꿈·결합문자·이모지 묶음을 나눌 수 있으므로 표시 경계를 선택 경계로 간주하지 마세요. 부분 기록과 실시간 출력에는 기존 조회를 사용합니다.
+
+#### AppKit 선택 범위를 원문에 맞추기
+
+변환하지 않은 원문 페이지의 `NSRange`를 `Text`로 보낼 수 있습니다. 예를 들어 `offset`이 1인 `한답\r\n`에서 첫 글자 뒤부터 끝까지 선택하면 다음과 같습니다.
+
+```jsonl
+{"Utf16Range":{"offset":1,"bytes":8,"location":1,"length":3}}
+{"TextRange":{"from":4,"to":9}}
+```
+
+- `offset`·`bytes`는 수신한 원문의 시작 위치와 길이(UTF-8 바이트, 최대 16 KiB), `location`·`length`는 그 페이지 안에서 센 UTF-16 단위입니다. 응답은 원문 기준 `[from, to)`입니다. 같은 `Transcript`·보이는 `Piece`·`TurnPin`에서 별도로 `Copy`를 요청하세요. `Turn`은 먼저 `PinTurn`으로 고정해야 합니다. 위치 조회로 복사 권한을 얻지는 않습니다.
+- 여러 페이지에 걸치면 같은 원문에서 각 끝점을 `length: 0`으로 따로 변환하세요. UTF-8 문자나 UTF-16 서로게이트 쌍 중간은 거절합니다. 결합 문자·이모지 묶음의 경계는 UI에서 판단하세요. 개행·유니코드 정규화나 마크다운 렌더링으로 바뀐 문자열의 좌표는 사용할 수 없습니다.
 
 ### 일부만 읽을 수 있는 대화 (macOS · Linux)
 

@@ -85,6 +85,11 @@ fn recovery_is_read_only_and_keeps_startup_status() {
     for request in [
         Request::OpenSession,
         Request::Memory,
+        Request::DirectoryPage {
+            dir: String::new(),
+            cursor: None,
+        },
+        Request::CloseDirectory { cursor: 1 },
         Request::TurnUsage {
             session: CONFIRMED.into(),
             version: 1,

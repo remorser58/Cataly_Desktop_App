@@ -36,6 +36,15 @@ fn text(document: u64, query: TextQuery) -> Request {
     }
 }
 
+fn native(offset: u64, bytes: u32, location: u32, length: u32) -> TextQuery {
+    TextQuery::Utf16Range {
+        offset,
+        bytes,
+        location,
+        length,
+    }
+}
+
 #[test]
 fn partial_history_never_becomes_a_contiguous_transcript() {
     use cataly_protocol::{Coverage, PieceKind};
@@ -93,6 +102,7 @@ fn partial_history_never_becomes_a_contiguous_transcript() {
         for index in [2, 3] {
             for query in [
                 page(),
+                native(0, 0, 0, 0),
                 TextQuery::Copy { from: 0, to: 1 },
                 TextQuery::Find {
                     from: 0,
@@ -126,6 +136,10 @@ fn partial_history_never_becomes_a_contiguous_transcript() {
         assert!(
             matches!(client.call(read(4,page())).unwrap(),Reply::Preview{text,..} if text=="뒤")
         );
+        assert!(matches!(
+            client.call(read(4, native(0, 3, 0, 1))).unwrap(),
+            Reply::TextRange { from: 0, to: 3 }
+        ));
         for query in [
             TextQuery::Viewport { at: 0 },
             TextQuery::PreviousViewport { before: 3 },
@@ -253,6 +267,22 @@ fn fork_selection_preserves_raw_bytes_and_scopes_snapshots_to_one_window() {
         );
 
         let needle = "글\r\n\u{1f642}";
+        let Reply::TextRange { from, to } = query(native(3, 12, 0, 5)) else {
+            panic!("missing native selection across two messages");
+        };
+        assert_eq!((from, to), (3, 12));
+        assert!(matches!(
+            query(native(3, 12, 5, 1)),
+            Reply::TextRange { from: 12, to: 15 }
+        ));
+        assert!(matches!(
+            query(native(3, 12, 6, 0)),
+            Reply::TextRange { from: 15, to: 15 }
+        ));
+        assert!(matches!(
+            query(native(0, TURN_PAGE as u32 + 1, 0, 1)),
+            Reply::Error(Fault::TooLarge)
+        ));
         assert!(matches!(
             query(TextQuery::Find {
                 from: 0,
@@ -287,7 +317,7 @@ fn fork_selection_preserves_raw_bytes_and_scopes_snapshots_to_one_window() {
             Reply::Preview { offset: 0, total: 15, text, .. } if text == "한글\r\n"
         ));
         assert!(matches!(
-            query(TextQuery::Copy { from: 3, to: 12 }),
+            query(TextQuery::Copy { from, to }),
             Reply::Preview { offset: 3, total: 15, text, .. } if text == needle
         ));
         assert!(matches!(
@@ -316,6 +346,13 @@ fn fork_selection_preserves_raw_bytes_and_scopes_snapshots_to_one_window() {
             TextQuery::PreviousViewport { before: u64::MAX },
             TextQuery::Copy { from: 4, to: 12 },
             TextQuery::Copy { from: 0, to: 11 },
+            native(3, 12, 3, 1),
+            native(3, 12, 4, 0),
+            native(3, 12, 5, 2),
+            native(4, 11, 0, 0),
+            native(3, 8, 0, 0),
+            native(3, 12, u32::MAX, 1),
+            native(u64::MAX, 1, 0, 0),
         ] {
             assert!(matches!(query(invalid), Reply::Error(Fault::InvalidPath)));
         }
@@ -338,6 +375,7 @@ fn fork_selection_preserves_raw_bytes_and_scopes_snapshots_to_one_window() {
                 page(document),
                 text(document, TextQuery::Viewport { at: 0 }),
                 text(document, TextQuery::PreviousViewport { before: bytes }),
+                text(document, native(3, 12, 0, 5)),
                 Request::CloseTranscript { document },
             ]
         };

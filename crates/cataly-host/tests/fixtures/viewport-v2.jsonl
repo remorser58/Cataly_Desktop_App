@@ -12,3 +12,10 @@
 {"receive":{"version":2,"id":4,"body":"Released"}}
 {"send":{"version":2,"id":5,"body":{"Text":{"source":{"Transcript":{"document":1}},"query":{"Viewport":{"at":0}}}}}}
 {"receive":{"version":2,"id":5,"body":{"Error":"Changed"}}}
+{"send":{"version":2,"id":6,"body":{"OpenTranscript":{"path":"$ROOT","leaf":null}}}}
+{"receive":{"version":2,"id":6,"body":{"Transcript":{"document":6,"session":"native","leaf":"00000002","digest":[81,73,31,80,39,254,198,47,61,41,126,5,247,195,106,92,108,118,35,130,177,244,218,101,152,162,125,76,74,126,223,195],"bytes":9,"blocks":2}}}}
+{"send":{"version":2,"id":7,"body":{"Text":{"source":{"Transcript":{"document":6}},"query":{"Utf16Range":{"offset":1,"bytes":8,"location":1,"length":3}}}}}}
+{"receive":{"version":2,"id":7,"body":{"TextRange":{"from":4,"to":9}}}}
+{"send":{"version":2,"id":8,"body":{"Text":{"source":{"Transcript":{"document":6}},"query":{"Copy":{"from":4,"to":9}}}}}}
+{"receive":{"version":2,"id":8,"body":{"Preview":{"path":"","offset":4,"total":9,"cursor":8}}}}
+{"utf8":"답\r\n"}

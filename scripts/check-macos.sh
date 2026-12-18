@@ -103,6 +103,16 @@ require_passed \
     macos_rejects_unavailable_roles_before_even_resolving_the_host \
     macos_accepts_system_paths_but_not_links_or_writable_ancestors \
     project::darwin::long_unicode_names_produce_a_partial_listing_that_fits_the_wire \
+    directory_pages_return_800_names_once_in_bounded_sorted_pages \
+    a_page_of_only_skipped_rows_stays_empty_and_the_stream_continues \
+    cursors_reject_replay_other_windows_and_wrong_dirs_without_losing_the_stream \
+    close_list_open_new_scans_and_window_close_release_the_stream \
+    swapping_the_directory_or_root_path_between_pages_is_changed \
+    case_aliases_neither_continue_nor_start_a_stream \
+    long_unicode_names_carry_over_between_pages_without_loss \
+    fork_selection_preserves_raw_bytes_and_scopes_snapshots_to_one_window \
+    transcript_viewports_emit_matching_metadata_and_unmodified_text \
+    partial_history_never_becomes_a_contiguous_transcript \
     probe::receipt::storage::batch_names_cannot_resolve_through_an_alias_or_escape_the_directory \
     oversized_requests_keep_review_state_and_request_ids \
     review_reopens_verify_before_using_warm_snapshots_and_keep_old_pins \
@@ -146,6 +156,8 @@ if [ -n "$feature" ]; then
         tests::macos_engine_denies_actions_without_writes \
         tests::macos_engine_rejects_receipt_before_resolving_host \
         tests::macos_engine_check_and_cli_use_confined_peer \
+        tests::macos_probe_cli_reports_prepare_and_confinement \
+        tests::macos_probe_cli_reports_rpc_and_shutdown_stages_without_engine_output \
         tests::macos_natives_sidecar_follows_build_opt_in \
         tests::macos_sessions_and_workspace_use_confined_peers \
         tests::macos_session_roles_reject_missing_engine_and_excess_capacity \

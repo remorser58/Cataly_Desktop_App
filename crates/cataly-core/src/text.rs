@@ -90,6 +90,42 @@ impl<B: AsRef<str>> Document<B> {
         (index < self.blocks.len()).then_some(index)
     }
 
+    /// Convert page-local UTF-16 endpoints to original UTF-8 byte offsets.
+    /// Never join blocks or allocate a UTF-16 buffer. Reject either half of
+    /// a split surrogate instead of widening the user's selection.
+    pub fn utf16_range(&self, page: Range<u64>, units: Range<u32>) -> Option<Range<u64>> {
+        if units.start > units.end
+            || u64::from(units.end) > page.end.checked_sub(page.start)?
+            || !self.is_boundary(page.end)
+        {
+            return None;
+        }
+        let (first, mut local) = self.position(page.start)?;
+        let mut byte = page.start;
+        if units.end == 0 {
+            return Some(byte..byte);
+        }
+        let mut count = 0u32;
+        let mut start = (units.start == 0).then_some(byte);
+        for (_, block) in &self.blocks[first..] {
+            for c in block.as_ref()[local..].chars() {
+                if byte == page.end {
+                    return None;
+                }
+                byte += c.len_utf8() as u64;
+                count = count.checked_add(c.len_utf16() as u32)?;
+                if count == units.start {
+                    start = Some(byte);
+                }
+                if count >= units.end {
+                    return (count == units.end).then_some(start?..byte);
+                }
+            }
+            local = 0;
+        }
+        None
+    }
+
     pub fn find(&self, query: &str, from: u64) -> Option<Range<u64>> {
         if query.is_empty() || query.len() as u64 > self.len.checked_sub(from)? {
             return None;

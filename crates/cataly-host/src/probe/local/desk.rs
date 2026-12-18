@@ -947,6 +947,9 @@ pub(crate) fn serve(
                 Request::Text { source, query } => {
                     let (state, selection) = match &source {
                         wire::TextSource::Turn { session, version } => {
+                            if matches!(query, wire::TextQuery::Utf16Range { .. }) {
+                                return Err(Fault::Unsupported);
+                            }
                             let state = find(session)?.lock();
                             if state.turn.version() != *version {
                                 return Err(Fault::Changed);

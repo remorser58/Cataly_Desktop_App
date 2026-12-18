@@ -6,6 +6,7 @@
 
 #[cfg(target_os = "macos")]
 pub(crate) mod darwin;
+mod listing;
 mod page;
 pub(super) mod review;
 use std::fs::File;
@@ -16,7 +17,8 @@ use std::os::fd::OwnedFd;
 use cataly_protocol::{Entry, Fault, MAX_ENTRIES, Reply};
 #[cfg(target_os = "macos")]
 use darwin::open_root;
-use rustix::fs::{self, AtFlags, Dir, FileType, Stat};
+use listing::Row;
+use rustix::fs::{self, Dir, FileType, Stat};
 #[cfg(target_os = "linux")]
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
@@ -44,6 +46,9 @@ pub(super) struct Project {
     root: String,
     selected: Option<Selection>,
     review: Option<review::Review>,
+    // Parked only while a directory page stream continues; legacy listings,
+    // one-page scans and review pins never hold a directory descriptor.
+    listing: Option<Box<listing::Listing>>,
 }
 
 // One cursor per connection, not one buffer or index per page.
@@ -150,11 +155,13 @@ impl Project {
             root,
             selected: None,
             review: None,
+            listing: None,
         })
     }
 
     pub(super) fn list(&mut self, dir: &str) -> Result<Reply, Fault> {
         self.selected = None;
+        self.listing = None;
         if !dir.is_empty() {
             check_rel(dir)?;
         }
@@ -178,23 +185,10 @@ impl Project {
                 partial = true;
                 break;
             };
-            let raw = e.file_name();
-            if matches!(raw.to_bytes(), b"." | b"..") {
-                continue;
-            }
-            let Some(name) = raw.to_str().ok().filter(|n| check_rel(n).is_ok()) else {
-                partial = true;
-                continue;
-            };
-            let ty = match e.file_type() {
-                FileType::Unknown => {
-                    fs::statat(reader.fd().map_err(fault)?, raw, AtFlags::SYMLINK_NOFOLLOW)
-                        .map_or(FileType::Unknown, |s| kind(&s))
-                }
-                t => t,
-            };
-            match ty {
-                FileType::Directory | FileType::RegularFile => {
+            match listing::classify(&reader, &e)? {
+                Row::Hidden => {}
+                Row::Unsupported => partial = true,
+                Row::Entry(name, directory) => {
                     if name.len() > remaining {
                         partial = true;
                         break;
@@ -202,10 +196,9 @@ impl Project {
                     remaining -= name.len();
                     entries.push(Entry {
                         name: name.to_owned(),
-                        directory: ty == FileType::Directory,
+                        directory,
                     });
                 }
-                _ => partial = true,
             }
         }
         #[cfg(target_os = "macos")]
@@ -216,11 +209,7 @@ impl Project {
             }
             self.verify()?;
         }
-        entries.sort_by(|a, b| {
-            b.directory
-                .cmp(&a.directory)
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        listing::sort(&mut entries);
         Ok(Reply::Listing {
             root: self.root.clone(),
             dir: dir.to_owned(),

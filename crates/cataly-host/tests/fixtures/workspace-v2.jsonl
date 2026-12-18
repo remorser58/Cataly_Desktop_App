@@ -17,3 +17,9 @@
 {"receive":{"version":2,"id":7,"body":{"Error":"UnknownSession"}}}
 {"send":{"version":2,"id":8,"body":"Sessions"}}
 {"receive":{"version":2,"id":8,"body":{"Sessions":[]}}}
+{"send":{"version":2,"id":9,"body":{"DirectoryPage":{"dir":"","cursor":null}}}}
+{"receive":{"version":2,"id":9,"body":{"DirectoryPage":{"root":"$ROOT","dir":"","entries":[{"name":"note.txt","directory":false}],"next":null,"skipped":false}}}}
+{"send":{"version":2,"id":10,"body":{"CloseDirectory":{"cursor":9}}}}
+{"receive":{"version":2,"id":10,"body":{"Error":"Changed"}}}
+{"send":{"version":2,"id":11,"body":"Sessions"}}
+{"receive":{"version":2,"id":11,"body":{"Sessions":[]}}}

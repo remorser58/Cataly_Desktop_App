@@ -57,6 +57,14 @@ fn history_is_explicit_and_standby_cannot_reopen_the_project() {
             client.call(open()).unwrap(),
             Reply::Listing { .. }
         ));
+        let page = || Request::DirectoryPage {
+            dir: String::new(),
+            cursor: None,
+        };
+        assert!(matches!(
+            client.call(page()).unwrap(),
+            Reply::DirectoryPage { entries, next: None, skipped: false, .. } if entries.is_empty()
+        ));
         drop(client);
         let (mut observer, snapshot) = wire::Connection::resume(backup, TIMEOUT).unwrap();
         assert!(matches!(snapshot, Reply::Turns(t) if t.is_empty()));
@@ -66,6 +74,10 @@ fn history_is_explicit_and_standby_cannot_reopen_the_project() {
         );
         assert!(matches!(
             observer.call(open()).unwrap(),
+            Reply::Error(Fault::Denied)
+        ));
+        assert!(matches!(
+            observer.call(page()).unwrap(),
             Reply::Error(Fault::Denied)
         ));
         assert!(

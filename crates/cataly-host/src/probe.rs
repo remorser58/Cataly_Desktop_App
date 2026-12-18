@@ -146,10 +146,42 @@ pub(super) fn run(engine: &Path, mode: Mode<'_>) -> Result<(), &'static str> {
     })
 }
 
+#[cfg(any(
+    all(target_os = "macos", feature = "macos-probe"),
+    all(test, target_os = "linux")
+))]
+#[derive(Clone, Copy)]
+enum Stage {
+    Prepare,
+    Confinement,
+    Ready,
+    State,
+    Shutdown,
+}
+
+#[cfg(any(
+    all(target_os = "macos", feature = "macos-probe"),
+    all(test, target_os = "linux")
+))]
+impl Stage {
+    fn evidence(self, fault: Fault) -> (Fault, &'static str) {
+        let stage = match (fault, self) {
+            (Fault::Cleanup, _) => "cleanup",
+            (_, Self::Prepare) => "prepare",
+            (_, Self::Confinement) => "confinement",
+            (_, Self::Ready) => "ready",
+            (_, Self::State) => "state",
+            (_, Self::Shutdown) => "shutdown",
+        };
+        (fault, stage)
+    }
+}
+
 #[cfg(all(target_os = "macos", feature = "macos-probe"))]
-pub(super) fn status(engine: &Path) -> Result<(), Fault> {
-    let session = session_id().map_err(|_| Fault::Unavailable)?;
-    execute(engine, &session).map_err(Failure::fault)
+pub(super) fn status(engine: &Path) -> Result<(), (Fault, &'static str)> {
+    let mut stage = Stage::Prepare;
+    let session = session_id().map_err(|_| stage.evidence(Fault::Unavailable))?;
+    execute(engine, &session, &mut stage).map_err(|failure| stage.evidence(failure.fault()))
 }
 
 #[cfg(all(target_os = "macos", feature = "macos-probe"))]
@@ -161,7 +193,7 @@ pub(super) fn desktop(
     let frame = || wire::Deadline::new(channel, std::time::Instant::now() + Duration::from_secs(5));
     let reply = match wire::receive(&mut frame(), 1)? {
         Request::Check if path.is_none() => {
-            status(engine).map_or_else(Reply::Error, |()| Reply::Checked)
+            status(engine).map_or_else(|(fault, _)| Reply::Error(fault), |()| Reply::Checked)
         }
         _ => Reply::Error(Fault::Denied),
     };
@@ -297,6 +329,7 @@ fn execute(
     engine: &Path,
     session: &str,
     #[cfg(target_os = "linux")] review: Option<&mut Review>,
+    #[cfg(target_os = "macos")] stage: &mut Stage,
 ) -> Result<(), Failure> {
     let home = private_home()?;
     let result = execute_in(
@@ -305,6 +338,8 @@ fn execute(
         session,
         #[cfg(target_os = "linux")]
         review,
+        #[cfg(target_os = "macos")]
+        stage,
     );
     home.close().map_err(|_| Failure::Cleanup).and(result)
 }
@@ -315,6 +350,7 @@ fn execute_in(
     home: &Path,
     session: &str,
     #[cfg(target_os = "linux")] review: Option<&mut Review>,
+    #[cfg(target_os = "macos")] stage: &mut Stage,
 ) -> Result<(), Failure> {
     #[cfg(target_os = "macos")]
     let command = darwin::command(engine, home, session)?;
@@ -337,7 +373,7 @@ fn execute_in(
         result
     });
     #[cfg(target_os = "macos")]
-    runtime.block_on(supervise::run(command, session, PROBE_BUDGET))
+    runtime.block_on(supervise::run(command, session, PROBE_BUDGET, stage))
 }
 
 #[cfg(target_os = "linux")]

@@ -218,6 +218,14 @@ pub(crate) fn files(
             Ok(listing)
         }
         Request::List { dir } => current.as_mut().ok_or(Fault::Denied)?.list(&dir),
+        Request::DirectoryPage { dir, cursor } => current
+            .as_mut()
+            .ok_or(Fault::Denied)?
+            .directory_page(dir, cursor, id),
+        Request::CloseDirectory { cursor } => current
+            .as_mut()
+            .ok_or(Fault::Denied)?
+            .close_directory(cursor),
         Request::RecoverReview { path } => {
             let text = probe::local::recover(Path::new(&path))?;
             Ok(Reply::Preview {

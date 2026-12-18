@@ -414,8 +414,8 @@ fn main() -> ExitCode {
     {
         return match probe::status(engine) {
             Ok(()) => report_idle(),
-            Err(fault) => {
-                eprintln!("probe: {fault:?}");
+            Err((fault, stage)) => {
+                eprintln!("probe: {fault:?} stage={stage}");
                 ExitCode::from(2)
             }
         };

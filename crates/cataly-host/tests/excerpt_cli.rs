@@ -103,10 +103,11 @@ fn transcript_viewports_emit_matching_metadata_and_unmodified_text() {
     let commands = r#"{"Viewport":{"at":2}}
 {"PreviousViewport":{"before":5}}
 {"PreviousViewport":{"before":3}}
+{"Utf16Range":{"offset":1,"bytes":8,"location":1,"length":2}}
 {"Page":{"from":0}}
 "#;
     let replies = run(rows, "transcript", None, commands, true);
-    let [_, forward, back, invalid, legacy] = replies.as_slice() else {
+    let [_, forward, back, invalid, range, legacy] = replies.as_slice() else {
         panic!("unexpected transcript replies");
     };
     assert_eq!(forward[0]["Viewport"]["offset"], 1);
@@ -115,6 +116,7 @@ fn transcript_viewports_emit_matching_metadata_and_unmodified_text() {
     assert_eq!(back[0]["Viewport"]["blocks"].as_array().unwrap().len(), 1);
     assert_eq!(back[1], "A한\r");
     assert_eq!(invalid, &json!({"Error":"InvalidPath"}));
+    assert_eq!(range, &json!({"TextRange":{"from":4,"to":6}}));
     assert_eq!(legacy, &json!([0, 9, "A한\r\n답"]));
 }
 

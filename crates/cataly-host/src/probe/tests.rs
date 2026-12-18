@@ -33,6 +33,23 @@ fn exchange(after: &str) -> Result<(), Failure> {
 }
 
 #[test]
+fn one_shot_stage_prefers_unconfirmed_cleanup() {
+    for (stage, name) in [
+        (Stage::Prepare, "prepare"),
+        (Stage::Confinement, "confinement"),
+        (Stage::Ready, "ready"),
+        (Stage::State, "state"),
+        (Stage::Shutdown, "shutdown"),
+    ] {
+        assert_eq!(stage.evidence(Fault::Deadline), (Fault::Deadline, name));
+        assert_eq!(
+            stage.evidence(Failure::Cleanup.fault()),
+            (Fault::Cleanup, "cleanup")
+        );
+    }
+}
+
+#[test]
 fn drain_after_stdin_close_includes_late_errors_and_exit_status() {
     assert_eq!(exchange("/usr/bin/head -c 131072 /dev/zero >&2"), Ok(()));
     assert_eq!(exchange("exit 13"), Err(Failure::Exit));

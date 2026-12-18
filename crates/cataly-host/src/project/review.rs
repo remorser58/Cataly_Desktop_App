@@ -302,6 +302,7 @@ impl Project {
             root: self.root.clone(),
             selected: None,
             review: None,
+            listing: None,
         })
     }
 

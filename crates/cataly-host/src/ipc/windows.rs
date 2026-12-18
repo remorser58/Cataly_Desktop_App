@@ -263,6 +263,27 @@ pub(crate) fn query_text<B: AsRef<str>>(
                 range: found.map(|r| (r.start, r.end)),
             });
         }
+        TextQuery::Utf16Range {
+            offset,
+            bytes,
+            location,
+            length,
+        } => {
+            if bytes as usize > wire::TURN_PAGE {
+                return Err(Fault::TooLarge);
+            }
+            let end = offset
+                .checked_add(u64::from(bytes))
+                .ok_or(Fault::InvalidPath)?;
+            let stop = location.checked_add(length).ok_or(Fault::InvalidPath)?;
+            let range = doc
+                .utf16_range(offset..end, location..stop)
+                .ok_or(Fault::InvalidPath)?;
+            return Ok(Reply::TextRange {
+                from: range.start,
+                to: range.end,
+            });
+        }
         TextQuery::Copy { from, to } => {
             if to.saturating_sub(from) > wire::MAX_TEXT as u64 {
                 return Err(Fault::TooLarge);

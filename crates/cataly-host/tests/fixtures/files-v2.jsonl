@@ -16,3 +16,9 @@
 {"receive":{"version":2,"id":6,"body":{"WindowClosed":{"window":1}}}}
 {"send":{"version":2,"id":7,"body":{"InWindow":{"window":1,"request":{"List":{"dir":""}}}}}}
 {"receive":{"version":2,"id":7,"body":{"Error":"Changed"}}}
+{"send":{"version":2,"id":8,"body":{"Open":{"path":"$ROOT"}}}}
+{"receive":{"version":2,"id":8,"body":{"Listing":{"root":"$ROOT","dir":"","entries":[{"name":"empty.txt","directory":false},{"name":"note.txt","directory":false}],"partial":false}}}}
+{"send":{"version":2,"id":9,"body":{"DirectoryPage":{"dir":"","cursor":null}}}}
+{"receive":{"version":2,"id":9,"body":{"DirectoryPage":{"root":"$ROOT","dir":"","entries":[{"name":"empty.txt","directory":false},{"name":"note.txt","directory":false}],"next":null,"skipped":false}}}}
+{"send":{"version":2,"id":10,"body":{"CloseDirectory":{"cursor":9}}}}
+{"receive":{"version":2,"id":10,"body":{"Error":"Changed"}}}

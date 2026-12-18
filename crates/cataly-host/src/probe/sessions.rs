@@ -294,6 +294,8 @@ pub(crate) fn serve(
                     | Request::Text { .. }
                     | Request::Open { .. }
                     | Request::List { .. }
+                    | Request::DirectoryPage { .. }
+                    | Request::CloseDirectory { .. }
                     | Request::Preview { .. }
                     | Request::Page { .. }
                     | Request::Baseline { .. }

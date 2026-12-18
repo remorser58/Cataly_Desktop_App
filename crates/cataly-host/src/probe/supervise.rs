@@ -23,6 +23,8 @@ use tokio::time::{Instant, timeout, timeout_at};
 use super::Failure;
 #[cfg(target_os = "linux")]
 use super::Review;
+#[cfg(target_os = "macos")]
+use super::Stage;
 use crate::MAX_FRAME_BYTES;
 use crate::rpc::{self, Expected, Signal};
 
@@ -208,7 +210,12 @@ pub(super) async fn run(
     session: &str,
     budget: Duration,
     #[cfg(target_os = "linux")] mut review: Option<&mut Review>,
+    #[cfg(target_os = "macos")] stage: &mut Stage,
 ) -> Result<(), Failure> {
+    #[cfg(target_os = "macos")]
+    {
+        *stage = Stage::Confinement;
+    }
     let deadline = Instant::now()
         .checked_add(budget)
         .ok_or(Failure::Deadline)?;
@@ -223,6 +230,8 @@ pub(super) async fn run(
             deadline,
             #[cfg(target_os = "linux")]
             review.as_deref_mut(),
+            #[cfg(target_os = "macos")]
+            stage,
         )
         .await;
         if result.is_err() {
@@ -249,6 +258,7 @@ async fn supervise(
     session: &str,
     deadline: Instant,
     #[cfg(target_os = "linux")] review: Option<&mut Review>,
+    #[cfg(target_os = "macos")] stage: &mut Stage,
 ) -> Result<(), Failure> {
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return Err(Failure::Spawn);
@@ -262,6 +272,8 @@ async fn supervise(
             deadline,
             #[cfg(target_os = "linux")]
             review,
+            #[cfg(target_os = "macos")]
+            stage,
         ),
     )
     .await
@@ -287,12 +299,17 @@ async fn exchange(
     session: &str,
     deadline: Instant,
     #[cfg(target_os = "linux")] mut review: Option<&mut Review>,
+    #[cfg(target_os = "macos")] stage: &mut Stage,
 ) -> Result<(), Failure> {
     let mut stdin = Some(stdin);
     let mut requested = false;
     let mut reader = BufReader::new(stdout);
     #[cfg(target_os = "macos")]
-    expect_marker(&mut reader, super::darwin::CONFINED).await?;
+    {
+        expect_marker(&mut reader, super::darwin::CONFINED).await?;
+        // The caller retains this progress even when the deadline drops the exchange.
+        *stage = Stage::Ready;
+    }
     let mut line = Vec::new();
     let mut answered = false;
     loop {
@@ -318,6 +335,10 @@ async fn exchange(
         };
         match rpc::decode(&line, session, expected) {
             Ok(Signal::Ready) if !requested => {
+                #[cfg(target_os = "macos")]
+                {
+                    *stage = Stage::State;
+                }
                 stdin
                     .as_mut()
                     .ok_or(Failure::Protocol)?
@@ -333,6 +354,10 @@ async fn exchange(
             }
             Ok(Signal::Session) if requested && !answered => {
                 answered = true;
+                #[cfg(target_os = "macos")]
+                {
+                    *stage = Stage::Shutdown;
+                }
                 #[cfg(target_os = "linux")]
                 if let Some(review) = review.as_deref_mut() {
                     let mut pipe = stdin.take().ok_or(Failure::Protocol)?;

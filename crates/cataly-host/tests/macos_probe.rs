@@ -95,6 +95,34 @@ mod tests {
             .unwrap()
     }
 
+    fn assert_probe_failure(run: std::process::Output, diagnostic: &str) {
+        assert_eq!(run.status.code(), Some(2));
+        assert!(run.stdout.is_empty());
+        assert_eq!(run.stderr, diagnostic.as_bytes());
+    }
+
+    #[test]
+    fn macos_probe_cli_reports_prepare_and_confinement() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        assert_probe_failure(
+            probe_cli(&dir.path().join(CANARY)),
+            "probe: Missing stage=prepare\n",
+        );
+
+        // A non-stdio descriptor survives exec; the trampoline must refuse
+        // it before writing the marker or starting the candidate engine.
+        let run = Command::new("/bin/sh")
+            .args(["-c", "exec \"$@\" 9</dev/null", "cataly-probe-fixture"])
+            .arg(host())
+            .args(["probe", "/usr/bin/true"])
+            .env_clear()
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_probe_failure(run, "probe: Isolation stage=confinement\n");
+    }
+
     #[test]
     fn macos_engine_check_reports_missing() {
         let dir = tempfile::tempdir_in("/private/tmp").unwrap();
@@ -254,8 +282,35 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&run.stderr)
         );
-        assert!(String::from_utf8_lossy(&run.stdout).contains("shutdown=confirmed"));
+        assert_eq!(
+            run.stdout,
+            b"rpc-ui=verified session=ephemeral idle=true shutdown=confirmed\n"
+        );
+        assert!(run.stderr.is_empty());
         assert_project_unchanged(&project);
+    }
+
+    #[test]
+    fn macos_probe_cli_reports_rpc_and_shutdown_stages_without_engine_output() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let project = create_project(dir.path());
+        let mut engine = compile_peer(dir.path(), "probe-peer");
+        for (name, diagnostic) in [
+            ("fail-ready", "probe: Storage stage=ready\n"),
+            ("fail-state", "probe: Protocol stage=state\n"),
+            ("fail-drain", "probe: Protocol stage=shutdown\n"),
+            ("fail-exit", "probe: Exited stage=shutdown\n"),
+        ] {
+            let path = engine.with_file_name(name);
+            fs::rename(&engine, &path).unwrap();
+            engine = path;
+            assert_probe_failure(probe_cli(&engine), diagnostic);
+            if name == "fail-state" {
+                let reply = exchange(&engine, Request::Check);
+                assert!(matches!(reply, Reply::Error(Fault::Protocol)), "{reply:?}");
+            }
+            assert_project_unchanged(&project);
+        }
     }
 
     fn session(reply: Reply) -> SessionInfo {
@@ -769,7 +824,24 @@ fn main() {
         .write_all(b"private home is writable")
         .unwrap();
 
+    let fixture = exe.file_name().and_then(|name| name.to_str()).unwrap();
+    if fixture.starts_with("fail-") {
+        eprintln!(
+            "{CANARY} engine={} pid={}",
+            exe.display(),
+            std::process::id()
+        );
+    }
     let mut stdout = io::stdout().lock();
+    if fixture == "fail-ready" {
+        // Distinguish the deliberate failure from EOF caused by a fixture panic.
+        writeln!(
+            stdout,
+            r#"{{"type":"notice","source":"session-persistence","level":"error","message":"{CANARY}"}}"#
+        )
+        .unwrap();
+        return;
+    }
     writeln!(
         stdout,
         r#"{{"type":"ready","protocolVersion":1,"maxFrameBytes":1048576}}"#
@@ -778,12 +850,12 @@ fn main() {
     stdout.flush().unwrap();
     let mut stdin = io::stdin().lock();
     let mut request = String::new();
-    let ids: &[&str] = match exe.file_name().and_then(|name| name.to_str()).unwrap() {
-        "check-peer" => &["probe"],
+    let ids: &[&str] = match fixture {
+        "check-peer" | "fail-state" | "fail-drain" | "fail-exit" => &["probe"],
         "session-peer" => &["probe", "state-1"],
         name => panic!("unknown peer fixture: {name}"),
     };
-    for id in ids {
+    for &id in ids {
         stdin.read_line(&mut request).unwrap();
         assert_eq!(
             request,
@@ -793,6 +865,7 @@ fn main() {
             fs::read_dir(&workspace).unwrap().next().is_none(),
             "project data was staged into the private workspace"
         );
+        let response_id = if fixture == "fail-state" { CANARY } else { id };
         writeln!(
             stdout,
             concat!(
@@ -801,7 +874,7 @@ fn main() {
                 r#""hasPendingAsyncWork":false,"queuedMessageCount":0,"messageCount":0,"dumpTools":[],"#,
                 r#""model":{{"provider":"cataly-local","id":"offline"}}}}}}"#,
             ),
-            id,
+            response_id,
             session
         )
         .unwrap();
@@ -814,6 +887,11 @@ fn main() {
         "unexpected RPC: {request:?}"
     );
     fs::remove_file(scratch).unwrap();
+    match fixture {
+        "fail-drain" => writeln!(stdout, "{CANARY}").unwrap(),
+        "fail-exit" => std::process::exit(13),
+        _ => {}
+    }
 }
 
 #[cfg(not(test))]
