@@ -4,6 +4,8 @@
 //! diagnostic chain and must report confinement before any RPC frame.
 
 pub(super) mod changes;
+#[cfg(target_os = "linux")]
+mod scratch;
 #[cfg(target_os = "macos")]
 use super::darwin::CONFINED;
 #[cfg(target_os = "linux")]
@@ -29,12 +31,21 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 const CAPACITY: usize = cataly_protocol::TURN_LIMIT;
 const CLOSE_BUDGET: Duration = Duration::from_secs(2);
 
+// One per connection, across all worker and scheduler lifetimes.
+#[derive(Default)]
+struct Registry {
+    changes: Changes,
+    workspace: bool,
+    #[cfg(target_os = "linux")]
+    scratch_failed: AtomicBool,
+}
+
 struct Control {
     id: String,
     state: Mutex<Session>,
     // At most one refresh is in flight. Close supersedes an undelivered refresh.
     wake: Notify,
-    changes: Arc<Changes>,
+    registry: Arc<Registry>,
     done: AtomicBool,
 }
 
@@ -46,7 +57,7 @@ struct Completion(Arc<Control>);
 impl Drop for Completion {
     fn drop(&mut self) {
         self.0.done.store(true, Ordering::Release);
-        self.0.changes.changed();
+        self.0.registry.changes.changed();
     }
 }
 
@@ -162,6 +173,35 @@ impl Slot {
     }
 }
 
+// A file-only Workspace needs no worker thread, reactor or timer driver.
+// Retain the runtime only while a worker can still require a join.
+struct Scheduler {
+    runtime: Runtime,
+    starts: Arc<Semaphore>,
+}
+
+impl Scheduler {
+    fn new() -> Result<Self, Fault> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            // Darwin may set CLOEXEC after pipe creation. Serialize the short
+            // setup/spawn section, never the independent async RPC exchanges.
+            .max_blocking_threads(if cfg!(target_os = "macos") {
+                1
+            } else {
+                CAPACITY
+            })
+            .enable_io()
+            .enable_time()
+            .build()
+            .map_err(|_| Fault::Unavailable)?;
+        Ok(Self {
+            runtime,
+            starts: Arc::new(Semaphore::new(CAPACITY)),
+        })
+    }
+}
+
 pub(crate) fn serve(
     engine: &Path,
     channel: &UnixStream,
@@ -171,21 +211,14 @@ pub(crate) fn serve(
     let mut views =
         workspace.then(|| crate::ipc::windows::Windows::new(cataly_protocol::HostRole::Workspace));
     let mut limit = CAPACITY;
-    let starts = Arc::new(Semaphore::new(CAPACITY));
-    let changes = Arc::new(Changes::new(hints));
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        // Darwin may set CLOEXEC after pipe creation. Serialize the short
-        // setup/spawn section, never the independent async RPC exchanges.
-        .max_blocking_threads(if cfg!(target_os = "macos") {
-            1
-        } else {
-            CAPACITY
-        })
-        .enable_io()
-        .enable_time()
-        .build()?;
-    let mut slots: Vec<Slot> = Vec::with_capacity(CAPACITY);
+    let registry = Arc::new(Registry {
+        changes: Changes::new(hints),
+        workspace,
+        #[cfg(target_os = "linux")]
+        scratch_failed: AtomicBool::new(false),
+    });
+    let mut scheduler: Option<Scheduler> = None;
+    let mut slots: Vec<Slot> = Vec::new();
     let result = crate::ipc::serve_requests(channel, |request, id| {
         if let Request::SetCapacity { jobs } = request {
             limit = crate::ipc::capacity(jobs, !slots.is_empty())?;
@@ -234,16 +267,23 @@ pub(crate) fn serve(
         // Arm before even collecting finished tasks. A concurrent transition
         // is either visible in this snapshot or produces a new wakeup (or both).
         if matches!(request, Request::WatchSessions) {
-            changes.arm()?;
+            registry.changes.arm()?;
         }
-        for slot in &mut slots {
-            if slot.owner.is_some() && slot.control.done.load(Ordering::Acquire) {
-                slot.join(&runtime);
+        if let Some(active) = &scheduler {
+            let mut needs_reaper = false;
+            for slot in &mut slots {
+                if slot.owner.is_some() && slot.control.done.load(Ordering::Acquire) {
+                    slot.join(&active.runtime);
+                }
+                // After a timed-out wait Tokio may still own an orphaned
+                // child. Keep its signal driver alive until host shutdown.
+                needs_reaper |= slot.owner.is_some() || slot.end.cleanup_failed;
+            }
+            if !needs_reaper {
+                scheduler = None;
             }
         }
-        dispatch(
-            &runtime, engine, &mut slots, &changes, &starts, request, workspace,
-        )
+        dispatch(&mut scheduler, engine, &mut slots, &registry, request)
     });
     // Signal all owners before waiting on any of them, even for malformed IPC.
     for slot in &slots {
@@ -251,8 +291,10 @@ pub(crate) fn serve(
             slot.control.wake.notify_one();
         }
     }
-    for slot in &mut slots {
-        slot.join(&runtime);
+    if let Some(active) = scheduler {
+        for slot in &mut slots {
+            slot.join(&active.runtime);
+        }
     }
     if slots.iter().any(|s| s.end.cleanup_failed) {
         return Err(io::Error::other("session cleanup failed"));
@@ -306,7 +348,7 @@ fn admission_keeps_a_closing_start_reserved_until_reaped() {
             id: String::from("starting"),
             state: Mutex::default(),
             wake: Notify::new(),
-            changes: Arc::default(),
+            registry: Arc::default(),
             done: AtomicBool::new(false),
         }),
         owner: Some(runtime.spawn(async { End::default() })),
@@ -328,13 +370,11 @@ fn admission_keeps_a_closing_start_reserved_until_reaped() {
 }
 
 fn dispatch(
-    runtime: &Runtime,
+    scheduler: &mut Option<Scheduler>,
     engine: &Path,
     slots: &mut Vec<Slot>,
-    changes: &Arc<Changes>,
-    starts: &Arc<Semaphore>,
+    registry: &Arc<Registry>,
     request: Request,
-    workspace: bool,
 ) -> Result<Reply, Fault> {
     let index_of = |id: &str| {
         slots
@@ -360,7 +400,7 @@ fn dispatch(
                 return Err(Fault::Changed);
             }
             slots.remove(index);
-            changes.changed();
+            registry.changes.changed();
             return Ok(Reply::Acknowledged { id: seen.id });
         }
         Request::OpenSession => {
@@ -373,7 +413,7 @@ fn dispatch(
             })?;
             admit(slots, super::memory::available)?;
             #[cfg(target_os = "linux")]
-            if workspace {
+            if registry.workspace {
                 let metadata = engine.metadata().map_err(|error| match error.kind() {
                     io::ErrorKind::NotFound => Fault::Missing,
                     _ => Fault::Unavailable,
@@ -386,16 +426,19 @@ fn dispatch(
                 id: session_id().map_err(|_| Fault::Unavailable)?,
                 state: Mutex::default(),
                 wake: Notify::new(),
-                changes: changes.clone(),
+                registry: registry.clone(),
                 done: AtomicBool::new(false),
             });
             let end = End::default();
             let info = control.info(&control.lock(), &end);
-            let owner = runtime.spawn(run(
+            let active = match scheduler {
+                Some(active) => active,
+                None => scheduler.insert(Scheduler::new()?),
+            };
+            let owner = active.runtime.spawn(run(
                 engine.to_owned(),
                 Completion(control.clone()),
-                workspace,
-                starts.clone(),
+                active.starts.clone(),
                 Instant::now(),
             ));
             slots.push(Slot {
@@ -403,7 +446,7 @@ fn dispatch(
                 owner: Some(owner),
                 end,
             });
-            changes.changed();
+            registry.changes.changed();
             return Ok(Reply::Session(info));
         }
         Request::RefreshSession { id } => (id, false),
@@ -427,7 +470,7 @@ fn dispatch(
     let info = control.info(&state, &slot.end);
     drop(state);
     control.wake.notify_one();
-    changes.changed();
+    registry.changes.changed();
     Ok(Reply::Session(info))
 }
 
@@ -442,7 +485,7 @@ pub(crate) fn exec(engine: &Path, session: &str, workspace: bool) {
     use std::io::Write;
     use std::os::unix::process::CommandExt;
     if let Ok(home) = std::env::current_dir()
-        && home.parent() == Some(Path::new("/tmp"))
+        && (home.parent() == Some(Path::new("/tmp")) || (workspace && scratch::valid_home(&home)))
         && home
             .file_name()
             .is_some_and(|s| s.as_encoded_bytes().starts_with(b"cataly-probe-"))
@@ -465,13 +508,7 @@ pub(crate) fn exec(engine: &Path, session: &str, workspace: bool) {
     }
 }
 
-async fn run(
-    engine: PathBuf,
-    owner: Completion,
-    workspace: bool,
-    starts: Arc<Semaphore>,
-    admitted: Instant,
-) -> End {
+async fn run(engine: PathBuf, owner: Completion, starts: Arc<Semaphore>, admitted: Instant) -> End {
     // FIFO queue time is not engine startup time. A full registry can have
     // seven preceding waves of four. Only status probes queue here, never
     // an approval or a prompt. Close remains immediate even at saturation.
@@ -492,19 +529,32 @@ async fn run(
     let mut permit = Some(permit);
     let deadline = Instant::now() + PROBE_BUDGET;
     let setup = owner.0.clone();
+    let workspace = setup.registry.workspace;
     let started = tokio::task::spawn_blocking(move || {
         if setup.lock().phase() == Phase::Closing {
             return Ok(None);
         }
         // The earlier sample predates the wait. Recheck before creating
         // a private home, off the async worker and outside the state lock.
-        if let Some(others) = recheck {
-            reserve(others, true, super::memory::available).map_err(|cause| End {
+        let home = if let Some(others) = recheck {
+            let measured = super::memory::available();
+            #[cfg(target_os = "linux")]
+            let available = measured.as_ref().ok().copied();
+            reserve(others, true, || measured).map_err(|cause| End {
                 cause: Some(cause),
                 cleanup_failed: false,
             })?;
-        }
-        let home = private_home()?;
+            #[cfg(target_os = "linux")]
+            {
+                setup.registry.queued_home(available)?
+            }
+            #[cfg(target_os = "macos")]
+            {
+                private_home()?
+            }
+        } else {
+            private_home()?
+        };
         #[cfg(target_os = "linux")]
         let command = {
             let mut command = tokio::process::Command::new("/proc/self/exe");
@@ -545,6 +595,8 @@ async fn run(
         match child {
             Ok(child) => Ok(Some((home, child))),
             Err(cause) => {
+                #[cfg(target_os = "linux")]
+                setup.registry.failed_start(home.path());
                 home.close().map_err(|_| Failure::Cleanup)?;
                 Err(End::from(cause))
             }
@@ -558,6 +610,10 @@ async fn run(
         Err(error) => return error,
     };
     let result = drive(&mut child, &owner.0, deadline, workspace, &mut permit).await;
+    #[cfg(target_os = "linux")]
+    if result.is_err() && permit.is_some() {
+        owner.0.registry.failed_start(home.path());
+    }
     let cleanup = async {
         if result.is_err() {
             supervise::cleanup(&mut child).await?;
@@ -649,7 +705,7 @@ async fn drive(
                     deadline = None;
                     drop(state);
                     drop(permit.take());
-                    control.changes.changed();
+                    control.registry.changes.changed();
                 }
             }
             Ok(Signal::Ignore) if ready => {}

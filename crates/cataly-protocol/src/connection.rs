@@ -39,7 +39,7 @@ impl HostRole {
     /// Whether a native launcher supplies a separate notification socket.
     /// The negotiated response, not this build preference, controls its use.
     pub fn uses_hints(self) -> bool {
-        cfg!(target_os = "linux")
+        self.supported_here()
             && matches!(
                 self,
                 Self::Sessions | Self::Workspace | Self::Local | Self::LocalHistory

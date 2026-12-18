@@ -258,14 +258,19 @@ const PROBE_BUDGET: Duration = Duration::from_secs(8);
 
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
 fn private_home() -> Result<tempfile::TempDir, Failure> {
+    private_home_in(if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    })
+}
+
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+fn private_home_in(root: &str) -> Result<tempfile::TempDir, Failure> {
     let home = tempfile::Builder::new()
         .prefix("cataly-probe-")
         .permissions(Permissions::from_mode(0o700))
-        .tempdir_in(if cfg!(target_os = "macos") {
-            "/private/tmp"
-        } else {
-            "/tmp"
-        })
+        .tempdir_in(root)
         .map_err(|_| Failure::Profile)?;
     if prepare_profile(home.path()).is_err() {
         home.close().map_err(|_| Failure::Cleanup)?;

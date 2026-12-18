@@ -35,6 +35,32 @@ fn private_stream(fd: impl AsFd) -> io::Result<UnixStream> {
     Ok(channel)
 }
 
+// Darwin does not promise distinct inode numbers for socketpair endpoints.
+// Duplicates share O_NONBLOCK. Before negotiating or writing any bytes,
+// require the hint writer to be nonblocking and control to remain blocking.
+// The launcher owns no copies of the inherited ends after spawn.
+#[cfg(any(test, all(target_os = "macos", feature = "macos-probe")))]
+fn independent_hint(control: &UnixStream, output: UnixStream) -> io::Result<Option<UnixStream>> {
+    use rustix::fs::{OFlags, fcntl_getfl};
+    let nonblocking = |stream: &UnixStream| -> io::Result<bool> {
+        Ok(fcntl_getfl(stream)?.contains(OFlags::NONBLOCK))
+    };
+    if nonblocking(control)? {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    if !nonblocking(&output)? {
+        output.set_nonblocking(true)?;
+        if nonblocking(control)? {
+            control.set_nonblocking(false)?;
+            return Ok(None);
+        }
+        if !nonblocking(&output)? {
+            return Err(ErrorKind::InvalidData.into());
+        }
+    }
+    Ok(Some(output))
+}
+
 pub(super) fn serve(role: Role<'_>, connect: bool) -> io::Result<()> {
     let channel = private_stream(io::stdin())?;
     let open = |kind, hints, standby| {
@@ -82,12 +108,17 @@ pub(super) fn serve(role: Role<'_>, connect: bool) -> io::Result<()> {
             } else {
                 HostRole::Sessions
             };
-            // Linux distinguishes duplicated sockets by inode. Do not assume
-            // that property on Darwin or mix hint bytes into the control FD.
             #[cfg(target_os = "linux")]
             let hints = hint_channel()?.1;
             #[cfg(target_os = "macos")]
-            let hints = None;
+            let hints = match private_stream(io::stdout()) {
+                Ok(output) => independent_hint(&channel, output)?,
+                Err(_) => None,
+            };
+            #[cfg(target_os = "macos")]
+            if let Some(socket) = &hints {
+                rustix::net::sockopt::set_socket_nosigpipe(socket, true)?;
+            }
             open(kind, hints.is_some(), false)?;
             probe::sessions::serve(engine, &channel, hints, workspace)
         }
@@ -238,6 +269,35 @@ pub(crate) fn files(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn duplicated_hint_restores_control_and_a_distinct_writer_is_nonblocking() {
+        use rustix::fs::{OFlags, fcntl_getfl};
+        use std::io::{Read, Write};
+        let (control, mut client) = UnixStream::pair().unwrap();
+        assert!(
+            independent_hint(&control, control.try_clone().unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert!(!fcntl_getfl(&control).unwrap().contains(OFlags::NONBLOCK));
+        let (output, mut receiver) = UnixStream::pair().unwrap();
+        let mut hint = independent_hint(&control, output).unwrap().unwrap();
+        assert!(fcntl_getfl(&hint).unwrap().contains(OFlags::NONBLOCK));
+        assert!(!fcntl_getfl(&receiver).unwrap().contains(OFlags::NONBLOCK));
+        hint = independent_hint(&control, hint).unwrap().unwrap();
+        hint.write_all(&[wire::SESSION_CHANGE]).unwrap();
+        wire::read_session_change(&mut receiver).unwrap();
+        (&control).write_all(b"frame").unwrap();
+        let mut bytes = [0; 5];
+        client.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"frame");
+        control.set_nonblocking(true).unwrap();
+        assert_eq!(
+            independent_hint(&control, hint).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
 
     #[test]
     fn preview_is_local_bounded_and_lossless() {

@@ -489,6 +489,34 @@ fn worker_exit_alone_wakes_the_listener_after_cleanup() {
 }
 
 #[test]
+fn new_worker_after_full_idle_keeps_the_old_terminal_evidence_and_wakes_the_client() {
+    use cataly_protocol::read_session_change;
+
+    let (mut host, mut hints) = Host::watching();
+    let first = host.open("ok");
+    host.close(&first);
+    let prior = host.wait(&first, SessionPhase::Closed);
+    assert!(
+        matches!(host.request(Request::WatchSessions), Reply::Sessions(rows)
+        if rows.as_slice() == std::slice::from_ref(&prior))
+    );
+    let second = host.open("ok");
+    assert_ne!(first, second);
+    read_session_change(&mut hints).unwrap();
+    let Reply::Sessions(rows) = host.request(Request::Sessions) else {
+        panic!("missing sessions after idle restart");
+    };
+    assert_eq!(rows[0], prior);
+    assert_eq!(rows[1].id, second);
+    assert_eq!(rows[1].phase, SessionPhase::Ready);
+    host.acknowledge(prior);
+    host.close(&second);
+    let closed = host.wait(&second, SessionPhase::Closed);
+    host.acknowledge(closed);
+    host.finish();
+}
+
+#[test]
 fn persistence_error_survives_exit_and_close() {
     let mut host = Host::new();
     let id = host.open("storage");

@@ -13,7 +13,7 @@ const LIVE: u8 = 1;
 /// When LIVE, one hint is owed and consumed by exactly one `changed`.
 const ARMED: u8 = 2;
 // A vanished peer must never raise SIGPIPE. Darwin has no MSG_NOSIGNAL;
-// `Changes::new` sets SO_NOSIGPIPE on the socket instead.
+// The host sets SO_NOSIGPIPE before advertising the socket instead.
 #[cfg(target_os = "linux")]
 const FLAGS: SendFlags = SendFlags::DONTWAIT.union(SendFlags::NOSIGNAL);
 #[cfg(target_os = "macos")]
@@ -27,10 +27,6 @@ pub(in crate::probe) struct Changes {
 
 impl Changes {
     pub(in crate::probe) fn new(socket: Option<UnixStream>) -> Self {
-        // Without SO_NOSIGPIPE a send could signal; offer no hints at all.
-        #[cfg(target_os = "macos")]
-        let socket =
-            socket.filter(|fd| rustix::net::sockopt::set_socket_nosigpipe(fd, true).is_ok());
         let state = AtomicU8::new(if socket.is_some() { LIVE } else { 0 });
         Self { socket, state }
     }
@@ -73,6 +69,13 @@ mod tests {
     use super::*;
     use std::io::{ErrorKind, Read};
 
+    fn pair() -> (UnixStream, UnixStream) {
+        let pair = UnixStream::pair().unwrap();
+        #[cfg(target_os = "macos")]
+        rustix::net::sockopt::set_socket_nosigpipe(&pair.0, true).unwrap();
+        pair
+    }
+
     fn pending(peer: &mut UnixStream) -> usize {
         let mut buf = [0u8; 8];
         match peer.read(&mut buf) {
@@ -91,7 +94,7 @@ mod tests {
     fn collapses_rearms_and_disables() {
         assert!(matches!(Changes::new(None).arm(), Err(Fault::Unsupported)));
         assert!(matches!(Changes::default().arm(), Err(Fault::Unsupported)));
-        let (a, mut b) = UnixStream::pair().unwrap();
+        let (a, mut b) = pair();
         b.set_nonblocking(true).unwrap();
         let changes = Changes::new(Some(a));
         for _ in 0..2 {
@@ -117,7 +120,7 @@ mod tests {
 
     #[test]
     fn full_socket_disables_hints_without_waiting() {
-        let (sender, _reader) = UnixStream::pair().unwrap();
+        let (sender, _reader) = pair();
         loop {
             match send(&sender, &[SESSION_CHANGE], FLAGS) {
                 Ok(1) => continue,

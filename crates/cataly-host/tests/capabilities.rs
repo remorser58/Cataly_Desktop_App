@@ -56,14 +56,14 @@ fn discovery_reports_this_builds_roles_and_limits_without_claiming_readiness() {
             "Sessions",
             diagnostics,
             &["engine"],
-            (linux, false),
+            (diagnostics, false),
         ),
         role(
             "workspace",
             "Workspace",
             diagnostics,
             &["engine"],
-            (linux, false),
+            (diagnostics, false),
         ),
         role("local", "Local", linux, &local, (linux, linux)),
         role(

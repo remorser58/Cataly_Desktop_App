@@ -72,8 +72,8 @@ cargo run --frozen -p cataly-host --features macos-probe -- probe /absolute/omp
 
 `macos-probe`는 `connect sessions /절대/omp`와 `connect workspace /절대/omp`도 추가합니다. **실제 Mac에서 OMP 기동과 격리 동작은 아직 검증되지 않았습니다.** 각 세션은 별도 임시 홈과 격리된 프로세스를 사용합니다. `Workspace`에서는 호스트가 파일을 읽고 비교할 수 있지만 엔진에 프로젝트 경로나 본문을 전달하지 않습니다. [보조 소켓 없는 연결 예제](crates/cataly-host/tests/fixtures/workspace-v2.jsonl)를 참고하세요.
 
-1. `OpenSession`이 반환한 ID를 저장합니다. `Opening`은 접수이며, `Sessions`에서 같은 ID가 `Ready`로 바뀌어야 기동이 확인됩니다. Mac에서는 `hints: false`이므로 `WatchSessions`가 아닌 `Sessions`를 사용합니다.
-2. `RefreshSession`은 상태만 갱신합니다. `Checking` 이후 같은 ID의 `revision`이 증가했는지 확인합니다. 응답을 기다리는 동안에만 간격을 두고 조회하세요.
+1. `OpenSession`이 반환한 ID를 저장합니다. `Opening`은 접수이며, 같은 ID가 `Ready`로 바뀌어야 기동이 확인됩니다. `HostLaunch`는 알림 전용 소켓을 제공합니다. Swift에서 직접 연결하려면 제어 소켓과 다른 익명 스트림 소켓 쌍을 만들고 호스트 쪽 끝을 표준 출력으로 전달하세요. 호스트의 제어 소켓은 블로킹 모드여야 합니다.
+2. `hints: true`이면 `WatchSessions`로 현재 목록을 받고, 알림 한 바이트(`0x01`)를 받을 때마다 `WatchSessions`를 다시 호출합니다. 주기적으로 조회할 필요가 없습니다. 보조 소켓이 없어 `hints: false`이면 `Sessions`로 직접 조회하세요. `RefreshSession` 후에는 `Checking`을 거쳐 같은 ID의 `revision`이 증가했는지 확인합니다.
 3. `CloseSession` 뒤 `Closed` 또는 `Lost`를 확인하고, 정리가 확인된 경우에만 해당 행 전체를 `AcknowledgeSession`으로 보냅니다. 연결을 닫으면 남은 세션도 종료합니다.
 
 Mac 진단의 상한은 호스트당 4개입니다. `Memory`는 커널의 여유 페이지와 파일 기반 페이지로 추정한 시작 여력을 표시합니다. 메모리 압박 시 여력을 0으로 보고, 값을 확인할 수 없으면 새 기동을 거절합니다. 기존 세션을 재시작하지 않습니다.
@@ -469,6 +469,10 @@ cargo run --locked -q -p cataly-host -- probe "$(command -v omp)"
 ### 여러 연결 유지 (Linux 백엔드)
 
 `Sessions`와 `Workspace`의 세션 한도는 기본 4개입니다. 첫 작업 전에 `SetCapacity`로 1~32개를 지정할 수 있습니다. 동시에 시작하는 엔진은 최대 4개입니다. 대기 중 닫은 세션은 실행하지 않습니다. 대기는 최대 70초이며, 순서가 오면 메모리를 다시 확인하고 엔진마다 8초 안에 시작을 확인합니다. 각 세션은 별도 홈과 작업 폴더를 사용하고 하위 프로세스 생성은 차단합니다. 목록은 마지막으로 확인한 상태를 보여 주며 새로고침할 때만 OMP에 다시 묻습니다. 연결이 끊긴 세션은 자동으로 재시작하지 않습니다.
+
+Linux `Workspace`에서 기동 순서를 기다린 진단은 메모리와 공간이 충분하면 `/dev/shm`의 개별 임시 홈을 사용합니다. OMP가 기동할 때마다 푸는 모듈의 디스크 쓰기를 줄이는 대신 세션이 살아 있는 동안 메모리를 더 씁니다. `/tmp`가 이미 메모리 파일 시스템이거나 실행이 제한된 경우, 또는 `/dev/shm`이 적합하지 않으면 기존 `/tmp`를 사용합니다. `/dev/shm`에서 기동에 실패하면 같은 연결의 이후 기동은 `/tmp`를 사용합니다. 이미 실행한 요청은 재시도하지 않습니다.
+
+호스트를 강제 종료하면 `/dev/shm/cataly-probe-*`가 재부팅까지 메모리를 점유할 수 있습니다. 직접 정리할 때는 해당 세션과 엔진이 종료된 것을 먼저 확인하세요. 로그아웃 시 공유 메모리를 정리하는 시스템에서는 로그아웃 전에 세션을 닫으세요.
 
 변경 알림을 구독하면 목록을 주기적으로 조회할 필요가 없습니다. 여러 상태가 연달아 바뀌면 알림 하나로 합치고, 알림을 받으면 최신 목록을 다시 가져옵니다. 알림 수신이 느리거나 끊겨도 조회·새로고침·종료는 계속 사용할 수 있습니다.
 

@@ -7,10 +7,14 @@ const CANARY: &str = "cataly-diagnostic-test-project-canary";
 #[cfg(test)]
 mod tests {
     use super::CANARY;
-    use cataly_protocol::{Fault, HostLaunch, HostRole, Reply, Request, SessionInfo, SessionPhase};
+    use cataly_protocol::{
+        Deadline, Fault, HostLaunch, HostRole, Reply, Request, SessionInfo, SessionPhase,
+        read_session_change,
+    };
     use std::fs::{self, Permissions};
-    use std::io::ErrorKind;
+    use std::io::{ErrorKind, Read};
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixStream;
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -222,22 +226,47 @@ mod tests {
         row
     }
 
-    fn snapshot(call: &mut dyn FnMut(Request) -> Reply) -> Vec<SessionInfo> {
-        let reply = call(Request::Sessions);
+    fn snapshot(reply: Reply) -> Vec<SessionInfo> {
         let Reply::Sessions(rows) = reply else {
             panic!("expected session snapshot, got {reply:?}");
         };
         rows
     }
 
+    struct SessionHints<'a> {
+        socket: &'a UnixStream,
+        deadline: Instant,
+    }
+
+    impl SessionHints<'_> {
+        fn assert_empty(&self) {
+            let mut socket = self.socket;
+            socket.set_nonblocking(true).unwrap();
+            let result = socket.read(&mut [0]);
+            socket.set_nonblocking(false).unwrap();
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::WouldBlock);
+        }
+
+        fn consume(&self) {
+            read_session_change(&mut Deadline::new(self.socket, self.deadline))
+                .expect("expected a session change before the session deadline");
+            // Concurrent changes must coalesce until the next arm.
+            self.assert_empty();
+        }
+    }
+
     fn await_pair(
         call: &mut dyn FnMut(Request) -> Reply,
+        hints: &SessionHints<'_>,
         ids: &[String; 2],
         phase: SessionPhase,
         revision: u64,
     ) -> Vec<SessionInfo> {
         loop {
-            let rows = snapshot(call);
+            // Every preceding watch, including one that returned the target
+            // snapshot, leaves one arm. Consume it before watching again.
+            hints.consume();
+            let rows = snapshot(call(Request::WatchSessions));
             assert!(
                 rows.len() == ids.len()
                     && rows.iter().all(|row| {
@@ -256,8 +285,6 @@ mod tests {
             {
                 return rows;
             }
-            // Wait for a positive state transition, not for silence on a socket.
-            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -335,22 +362,26 @@ mod tests {
     fn with_session_host(
         launch: HostLaunch<'_>,
         role: HostRole,
-        check: impl FnOnce(&mut dyn FnMut(Request) -> Reply),
+        check: impl FnOnce(&mut dyn FnMut(Request) -> Reply, SessionHints<'_>),
     ) {
         let mut launched = launch.spawn(&host()).unwrap();
         let result = catch_unwind(AssertUnwindSafe(|| {
             let limit = Instant::now() + Duration::from_secs(25);
-            assert!(launched.hints.is_none() && launched.standby.is_none());
+            let hints = SessionHints {
+                socket: launched.hints.as_ref().expect("session hint socket"),
+                deadline: limit,
+            };
+            assert!(launched.standby.is_none());
             let caps = launched.connection.negotiate().unwrap();
             assert_eq!(caps.role, role);
-            assert!(!caps.hints && !caps.standby, "{caps:?}");
+            assert!(caps.hints && !caps.standby, "{caps:?}");
             let mut call = |request| {
                 assert!(Instant::now() < limit, "{role:?} session deadline");
                 let reply = launched.connection.call(request).unwrap();
                 assert!(Instant::now() < limit, "{role:?} deadline: {reply:?}");
                 reply
             };
-            check(&mut call);
+            check(&mut call, hints);
         }));
 
         // Also close the connection on an assertion failure so the host can
@@ -385,13 +416,8 @@ mod tests {
         use SessionPhase::{Checking, Closed, Closing, Opening, Ready};
 
         let path = fixture_project.map(|p| p.to_str().unwrap());
-        with_session_host(launch, role, |call| {
-            assert!(snapshot(call).is_empty());
-            let watch = call(Request::WatchSessions);
-            assert!(
-                matches!(watch, Reply::Error(Fault::Unsupported)),
-                "{watch:?}"
-            );
+        with_session_host(launch, role, |call, hints| {
+            assert!(snapshot(call(Request::Sessions)).is_empty());
             // Two in-flight starts need 2 × 256 MiB plus 64 MiB headroom.
             let capacity = call(Request::SetCapacity { jobs: 2 });
             assert!(
@@ -404,6 +430,10 @@ mod tests {
                 assert_project_listing(role, path, call(Request::Open { path: path.into() }));
             }
 
+            // Arm before opening so even two immediately ready workers must
+            // deliver a hint. The empty watch itself is not a change.
+            assert!(snapshot(call(Request::WatchSessions)).is_empty());
+            hints.assert_empty();
             // Start both generations before waiting for either worker.
             let ids = [(); 2].map(|()| {
                 let row = session(call(Request::OpenSession));
@@ -411,7 +441,7 @@ mod tests {
                 row.id
             });
             assert_ne!(ids[0], ids[1]);
-            await_pair(call, &ids, Ready, 1);
+            await_pair(call, &hints, &ids, Ready, 1);
 
             if let Some(path) = path {
                 check_fixture_requests(call, role, path, &ids[0]);
@@ -422,7 +452,7 @@ mod tests {
                 assert_eq!(&row.id, id);
                 assert_eq!((row.phase, row.revision), (Checking, 1), "{row:?}");
             }
-            await_pair(call, &ids, Ready, 2);
+            await_pair(call, &hints, &ids, Ready, 2);
 
             for id in &ids {
                 let row = session(call(Request::CloseSession { id: id.clone() }));
@@ -430,7 +460,7 @@ mod tests {
                 assert!(matches!(row.phase, Closing | Closed), "{row:?}");
                 assert_eq!(row.revision, 2, "{row:?}");
             }
-            let terminal = await_pair(call, &ids, Closed, 2);
+            let terminal = await_pair(call, &hints, &ids, Closed, 2);
             for row in terminal {
                 let id = row.id.clone();
                 let reply = call(Request::AcknowledgeSession(row));
@@ -439,7 +469,9 @@ mod tests {
                     "{reply:?}"
                 );
             }
-            assert!(snapshot(call).is_empty());
+            // Both acknowledgements share the last arm. Finish unarmed.
+            hints.consume();
+            assert!(snapshot(call(Request::Sessions)).is_empty());
         });
     }
 
@@ -455,7 +487,7 @@ mod tests {
         let dir = tempfile::tempdir_in("/private/tmp").unwrap();
         let engine = dir.path().join("not-installed");
         for (launch, role) in session_launches(&engine) {
-            with_session_host(launch, role, |call| {
+            with_session_host(launch, role, |call, _| {
                 let reply = call(Request::SetCapacity { jobs: 5 });
                 assert!(
                     matches!(reply, Reply::Error(Fault::Capacity)),
@@ -466,7 +498,7 @@ mod tests {
                     matches!(reply, Reply::Error(Fault::Missing)),
                     "{role:?} missing engine: {reply:?}"
                 );
-                assert!(snapshot(call).is_empty());
+                assert!(snapshot(call(Request::Sessions)).is_empty());
             });
         }
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);

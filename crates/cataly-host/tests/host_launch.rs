@@ -1,20 +1,20 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 use cataly_protocol::{Connection, Fault};
 use cataly_protocol::{HostLaunch, HostRole, Reply, Request, SpawnedHost};
 use std::fs;
 use std::io::ErrorKind;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 use std::time::Duration;
 use tempfile::tempdir;
 
 const HOST: &str = env!("CARGO_BIN_EXE_cataly-host");
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 const TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(target_os = "linux")]
 const FALSE: &str = "/bin/false";
@@ -94,7 +94,7 @@ fn recovery_has_a_dedicated_connection_without_auxiliary_channels() {
     assert!(host.shutdown().unwrap().success());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 #[test]
 fn session_watch_is_available_without_starting_a_worker() {
     let engine = Path::new(FALSE);
@@ -121,6 +121,67 @@ fn session_watch_is_available_without_starting_a_worker() {
         drop(host.connection);
         assert_eq!(hints.read(&mut [0]).unwrap(), 0);
         assert!(host.child.wait().unwrap().success());
+    }
+}
+
+/// A raw native client may hand one socket to the host as both stdin and
+/// stdout. That duplicate is never a hint channel: the role stays
+/// snapshot-only and no wakeup byte may interleave with control frames.
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+#[test]
+fn raw_clients_sharing_one_socket_stay_snapshot_only() {
+    use std::net::Shutdown;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+
+    for role in [HostRole::Workspace, HostRole::Sessions] {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let mut raw = client.try_clone().unwrap();
+        let mut child = Command::new(HOST)
+            .env_clear()
+            .current_dir("/")
+            .args(["connect", role.argument(), FALSE])
+            .stdin(Stdio::from(OwnedFd::from(peer.try_clone().unwrap())))
+            .stdout(Stdio::from(OwnedFd::from(peer)))
+            .spawn()
+            .unwrap();
+        let mut connection = Connection::new(client, role, TIMEOUT);
+        let caps = connection.negotiate().unwrap();
+        assert_eq!(caps.role, role);
+        assert!(!caps.hints && !caps.standby, "{role:?}: {caps:?}");
+        let watch = |connection: &mut Connection| {
+            let reply = connection.call(Request::WatchSessions).unwrap();
+            assert!(
+                matches!(reply, Reply::Error(Fault::Unsupported)),
+                "{role:?}: {reply:?}"
+            );
+        };
+        watch(&mut connection);
+        assert!(matches!(
+            connection.call(Request::Sessions).unwrap(),
+            Reply::Sessions(rows) if rows.is_empty()
+        ));
+        let reply = connection.call(Request::OpenWindow).unwrap();
+        match role {
+            HostRole::Workspace => assert!(matches!(reply, Reply::Window { .. })),
+            _ => assert!(matches!(reply, Reply::Error(Fault::Denied))),
+        }
+        // A refused arm stays refused rather than becoming armed later.
+        watch(&mut connection);
+        assert!(matches!(
+            connection.call(Request::Sessions).unwrap(),
+            Reply::Sessions(rows) if rows.is_empty()
+        ));
+        // Control EOF ends the host; every byte it ever wrote to the shared
+        // socket must have been a reply frame the connection consumed.
+        raw.shutdown(Shutdown::Write).unwrap();
+        raw.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut stray = Vec::new();
+        raw.read_to_end(&mut stray).unwrap();
+        assert!(stray.is_empty(), "{role:?}: stray bytes {stray:?}");
+        assert!(child.wait().unwrap().success());
+        drop(connection);
     }
 }
 
