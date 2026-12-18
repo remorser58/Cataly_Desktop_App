@@ -107,11 +107,13 @@ if "$probe"; then
         --test host_launch --test desktop --test native_wire --test macos_probe --test capabilities
     require_passed engine_v2_native_client \
         workspace_v2_native_client_without_hints \
+        workspace_v2_native_client_failed_session_with_hints \
         session_watch_is_available_without_starting_a_worker \
         raw_clients_sharing_one_socket_stay_snapshot_only \
         ipc::tests::duplicated_hint_restores_control_and_a_distinct_writer_is_nonblocking \
         probe::sessions::changes::tests::collapses_rearms_and_disables \
         probe::sessions::changes::tests::full_socket_disables_hints_without_waiting \
+        probe::sessions::end_tests::losing_one_engine_keeps_the_other_rows_decodable \
         discovery_reports_this_builds_roles_and_limits_without_claiming_readiness \
         the_launcher_refuses_every_role_and_receipt_discovery_omits \
         probe::darwin::tests::profile_refuses_network_fork_and_outside_files_in_a_real_child \

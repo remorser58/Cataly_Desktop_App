@@ -95,6 +95,28 @@ enum Failure {
     Cancellation,
 }
 
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+impl Failure {
+    // Session snapshots and Darwin status only. Local turns and Linux
+    // cancellation diagnostics carry different delivery and size semantics.
+    fn fault(self) -> Fault {
+        match self {
+            Self::Missing => Fault::Missing,
+            Self::Spawn | Self::Io => Fault::Unavailable,
+            #[cfg(target_os = "linux")]
+            Self::Terminal | Self::Cancellation => Fault::Unavailable,
+            Self::Profile | Self::Isolation => Fault::Isolation,
+            Self::Deadline => Fault::Deadline,
+            Self::Protocol | Self::Truncated | Self::Oversize => Fault::Protocol,
+            Self::Storage => Fault::Storage,
+            Self::Exit => Fault::Exited,
+            Self::Cleanup => Fault::Cleanup,
+            #[cfg(target_os = "linux")]
+            Self::Denied | Self::ProviderHold(_) => Fault::Denied,
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 pub(super) enum Mode<'a> {
@@ -127,16 +149,7 @@ pub(super) fn run(engine: &Path, mode: Mode<'_>) -> Result<(), &'static str> {
 #[cfg(all(target_os = "macos", feature = "macos-probe"))]
 pub(super) fn status(engine: &Path) -> Result<(), Fault> {
     let session = session_id().map_err(|_| Fault::Unavailable)?;
-    execute(engine, &session).map_err(|failure| match failure {
-        Failure::Missing => Fault::Missing,
-        Failure::Isolation | Failure::Profile => Fault::Isolation,
-        Failure::Cleanup => Fault::Cleanup,
-        Failure::Storage => Fault::Storage,
-        Failure::Deadline => Fault::Deadline,
-        Failure::Protocol | Failure::Truncated | Failure::Oversize => Fault::Protocol,
-        Failure::Exit => Fault::Exited,
-        Failure::Io | Failure::Spawn => Fault::Unavailable,
-    })
+    execute(engine, &session).map_err(Failure::fault)
 }
 
 #[cfg(all(target_os = "macos", feature = "macos-probe"))]

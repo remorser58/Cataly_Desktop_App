@@ -108,22 +108,8 @@ impl End {
 impl From<Failure> for End {
     fn from(failure: Failure) -> Self {
         let cleanup_failed = matches!(failure, Failure::Cleanup);
-        let cause = match failure {
-            Failure::Missing => Fault::Missing,
-            Failure::Spawn | Failure::Io => Fault::Unavailable,
-            #[cfg(target_os = "linux")]
-            Failure::Terminal | Failure::Cancellation => Fault::Unavailable,
-            Failure::Profile | Failure::Isolation => Fault::Isolation,
-            Failure::Deadline => Fault::Deadline,
-            Failure::Protocol | Failure::Truncated | Failure::Oversize => Fault::Protocol,
-            Failure::Storage => Fault::Storage,
-            Failure::Exit => Fault::Exited,
-            Failure::Cleanup => Fault::Cleanup,
-            #[cfg(target_os = "linux")]
-            Failure::Denied | Failure::ProviderHold(_) => Fault::Denied,
-        };
         Self {
-            cause: Some(cause),
+            cause: Some(failure.fault()),
             cleanup_failed,
         }
     }
@@ -132,6 +118,64 @@ impl From<Failure> for End {
 #[cfg(test)]
 mod end_tests {
     use super::*;
+
+    #[test]
+    fn losing_one_engine_keeps_the_other_rows_decodable() {
+        use Failure::*;
+        for cleanup_failed in [false, true] {
+            for (failure, cause) in [
+                (Missing, Fault::Missing),
+                (Spawn, Fault::Unavailable),
+                (Profile, Fault::Isolation),
+                (Isolation, Fault::Isolation),
+                (Io, Fault::Unavailable),
+                (Deadline, Fault::Deadline),
+                (Protocol, Fault::Protocol),
+                (Truncated, Fault::Protocol),
+                (Oversize, Fault::Protocol),
+                (Storage, Fault::Storage),
+                (Exit, Fault::Exited),
+                (Cleanup, Fault::Cleanup),
+                #[cfg(target_os = "linux")]
+                (Terminal, Fault::Unavailable),
+                #[cfg(target_os = "linux")]
+                (Denied, Fault::Denied),
+                #[cfg(target_os = "linux")]
+                (
+                    ProviderHold(cataly_protocol::ProviderHold::Unresolved),
+                    Fault::Denied,
+                ),
+                #[cfg(target_os = "linux")]
+                (Cancellation, Fault::Unavailable),
+            ] {
+                let (mut client, mut server) = UnixStream::pair().unwrap();
+                let cleanup = if cleanup_failed { Err(Cleanup) } else { Ok(()) };
+                let end = End::from_results(Err(failure), cleanup);
+                let ready = SessionInfo {
+                    id: "11111111-1111-4111-8111-111111111111".into(),
+                    phase: SessionPhase::Ready,
+                    revision: 1,
+                    cause: None,
+                    cleanup_failed: false,
+                };
+                let lost = SessionInfo {
+                    id: "22222222-2222-4222-8222-222222222222".into(),
+                    phase: SessionPhase::Lost,
+                    revision: 0,
+                    cause: end.cause,
+                    cleanup_failed: end.cleanup_failed,
+                };
+                cataly_protocol::respond(&mut server, 1, Reply::Sessions(vec![ready, lost]))
+                    .unwrap();
+                server.shutdown(std::net::Shutdown::Write).unwrap();
+                let reply = cataly_protocol::call(&mut client, 1, Request::WatchSessions).unwrap();
+                assert!(matches!(reply, Reply::Sessions(rows)
+                    if rows[0].phase == SessionPhase::Ready
+                        && rows[1].cause == Some(cause)
+                        && rows[1].cleanup_failed == (cause == Fault::Cleanup || cleanup_failed)));
+            }
+        }
+    }
 
     #[test]
     fn end_from_results_keeps_first_cause_and_flags_cleanup() {

@@ -76,6 +76,8 @@ cargo run --frozen -p cataly-host --features macos-probe -- probe /absolute/omp
 2. `hints: true`이면 `WatchSessions`로 현재 목록을 받고, 알림 한 바이트(`0x01`)를 받을 때마다 `WatchSessions`를 다시 호출합니다. 주기적으로 조회할 필요가 없습니다. 보조 소켓이 없어 `hints: false`이면 `Sessions`로 직접 조회하세요. `RefreshSession` 후에는 `Checking`을 거쳐 같은 ID의 `revision`이 증가했는지 확인합니다.
 3. `CloseSession` 뒤 `Closed` 또는 `Lost`를 확인하고, 정리가 확인된 경우에만 해당 행 전체를 `AcknowledgeSession`으로 보냅니다. 연결을 닫으면 남은 세션도 종료합니다.
 
+`Lost`는 해당 엔진의 유실이지 호스트와의 연결 단절이 아닙니다. 제어 연결이 유지되면 `Workspace`에서 파일 검토를 계속할 수 있습니다. `AcknowledgeSession`에 `Changed`가 오면 이전 행을 다시 보내지 말고 최신 목록에서 `cause`와 `cleanup_failed`를 확인하세요. `cleanup_failed`가 참이면 해당 행을 지우거나 새 엔진을 열 수 없습니다. [독립 소켓을 쓰는 네이티브 연결 검사](crates/cataly-host/tests/native_wire.rs)는 이 실패 경로를 실제 호스트와 대조합니다.
+
 Mac 진단의 상한은 호스트당 4개입니다. `Memory`는 커널의 여유 페이지와 파일 기반 페이지로 추정한 시작 여력을 표시합니다. 메모리 압박 시 여력을 0으로 보고, 값을 확인할 수 없으면 새 기동을 거절합니다. 기존 세션을 재시작하지 않습니다.
 
 이 실험은 macOS에서 폐기 예정인 `/usr/bin/sandbox-exec`에 의존합니다. 제한을 적용하지 못하면 격리 없이 다시 실행하지 않습니다. 서명한 배포 앱의 App Sandbox 검증을 대체하지 않습니다.
